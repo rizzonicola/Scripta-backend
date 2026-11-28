@@ -8,8 +8,14 @@
 # Go 1.26: il binario di produzione deve includere le correzioni di sicurezza
 # della stdlib (net/http, crypto/tls, crypto/x509, html/template). Le patch
 # 1.26.9 correggono net/http, net/textproto, crypto/tls e html/template;
-# crypto/x509 richiede 1.26.10 (GO-2026-6809). Il tag è fissato alla patch
-# verificata per rendere la build riproducibile.
+# crypto/x509 richiede 1.26.10 (GO-2026-6809).
+# 1.26.10 è anche l'ultima patch che linka con l'archivio precompilato
+# ufficiale di go-libsql: da 1.26.11 il link fallisce (issue #93). Il pin è
+# quindi obbligatorio finché l'upstream non è compatibile. Resta esposta
+# GO-2026-6859 (net/http, MaxBytesReader), da mitigare con un limite di
+# richiesta al reverse proxy; rimuovere il pin appena go-libsql supporta
+# 1.26.11+.
+# Il tag è fissato alla patch verificata per rendere la build riproducibile.
 # Digest multi-arch (OCI index) fissato: il tag da solo può essere ripuntato.
 FROM golang:1.26.10-bookworm@sha256:23ce71337b726608afb1bc00986e630a05034a87a87ea1fc2cd1ae5cf33387eb AS builder
 

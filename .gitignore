@@ -24,6 +24,9 @@ profile.cov
 go.work
 go.work.sum
 
+# govulncheck JSON output (CI/local scan artifact)
+govulncheck.json
+
 # env file
 .env
 
