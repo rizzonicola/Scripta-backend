@@ -52,83 +52,97 @@ func (l *UserRateLimiter) Allow(userID string) bool {
 	return l.limiter.allow(userID)
 }
 
-// rateLimitEntry è lo stato del token bucket di una singola chiave (IP o
-// utente).
+// rateLimitEntry è lo stato del token bucket di una singola chiave.
 type rateLimitEntry struct {
 	mu       sync.Mutex
 	tokens   float64
 	lastSeen time.Time
+	refs     int // protetto da keyedRateLimiter.mu
 }
 
-// keyedRateLimiter implementa un token bucket per chiave con refill continuo
-// (non a finestre fisse: evita il classico "doppio burst" a cavallo di due
-// finestre adiacenti).
-//
-// Pulizia: la mappa NON viene mai svuotata per intero. Un ticker periodico
-// rimuove SOLO le singole entry inattive da più di staleAfter, così la
-// mappa non cresce indefinitamente ma il contatore di una chiave sotto attacco
-// attivo non viene mai azzerato a metà (a differenza di un reset globale
-// periodico, che regalerebbe gratuitamente un nuovo bucket pieno a
-// chiunque stia proprio in quel momento tentando un brute force).
+const (
+	rateLimitPruneInterval = 5 * time.Minute
+	// Un client non autenticato può scegliere liberamente molti indirizzi
+	// sorgente solo se il proxy non è configurato correttamente. Il tetto
+	// limita comunque la memoria trattenuta da chiavi distinte.
+	maxRateLimitEntries = 10000
+)
+
+// keyedRateLimiter implementa un token bucket per chiave con refill continuo.
+// La pulizia è on-demand: non crea goroutine/ticker per ogni router/limiter.
+// La mappa/refcount sono protetti da mu; ogni bucket ha il proprio mutex per
+// non serializzare richieste che arrivano da chiavi diverse.
 type keyedRateLimiter struct {
 	mu         sync.Mutex
 	entries    map[string]*rateLimitEntry
 	ratePerSec float64
 	burst      float64
 	staleAfter time.Duration
+	nextPrune  time.Time
 }
 
 func newKeyedRateLimiter(ratePerSec, burst float64, staleAfter time.Duration) *keyedRateLimiter {
-	l := &keyedRateLimiter{
+	now := time.Now()
+	return &keyedRateLimiter{
 		entries:    make(map[string]*rateLimitEntry),
 		ratePerSec: ratePerSec,
 		burst:      burst,
 		staleAfter: staleAfter,
+		nextPrune:  now.Add(rateLimitPruneInterval),
 	}
-	go l.pruneLoop()
-	return l
 }
 
-func (l *keyedRateLimiter) pruneLoop() {
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-	for range ticker.C {
-		cutoff := time.Now().Add(-l.staleAfter)
-		l.mu.Lock()
-		for key, e := range l.entries {
-			e.mu.Lock()
-			last := e.lastSeen
-			e.mu.Unlock()
-			if last.Before(cutoff) {
-				delete(l.entries, key)
-			}
+// pruneLocked rimuove bucket non usati nel periodo staleAfter. Deve essere
+// chiamata con l.mu acquisito.
+func (l *keyedRateLimiter) pruneLocked(now time.Time) {
+	cutoff := now.Add(-l.staleAfter)
+	for key, entry := range l.entries {
+		// refs == 0 significa che nessun chiamante può aggiornare il
+		// bucket: solo allora lastSeen è stabile e l'entry eliminabile.
+		if entry.refs == 0 && entry.lastSeen.Before(cutoff) {
+			delete(l.entries, key)
 		}
-		l.mu.Unlock()
 	}
+	l.nextPrune = now.Add(rateLimitPruneInterval)
 }
 
 func (l *keyedRateLimiter) allow(key string) bool {
+	now := time.Now()
 	l.mu.Lock()
+	if !now.Before(l.nextPrune) {
+		l.pruneLocked(now)
+	}
 	e, ok := l.entries[key]
 	if !ok {
-		e = &rateLimitEntry{tokens: l.burst, lastSeen: time.Now()}
+		if len(l.entries) >= maxRateLimitEntries {
+			// Un tentativo di espandere ulteriormente la mappa non deve
+			// trasformarsi in crescita memoria illimitata.
+			l.pruneLocked(now)
+			if len(l.entries) >= maxRateLimitEntries {
+				l.mu.Unlock()
+				return false
+			}
+		}
+		e = &rateLimitEntry{tokens: l.burst, lastSeen: now}
 		l.entries[key] = e
 	}
+	e.refs++
 	l.mu.Unlock()
 
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	now := time.Now()
 	e.tokens += now.Sub(e.lastSeen).Seconds() * l.ratePerSec
 	if e.tokens > l.burst {
 		e.tokens = l.burst
 	}
 	e.lastSeen = now
-
-	if e.tokens < 1 {
-		return false
+	allowed := e.tokens >= 1
+	if allowed {
+		e.tokens--
 	}
-	e.tokens--
-	return true
+	e.mu.Unlock()
+
+	l.mu.Lock()
+	e.refs--
+	l.mu.Unlock()
+	return allowed
 }

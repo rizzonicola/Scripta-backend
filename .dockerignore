@@ -1,5 +1,20 @@
+# Git/editor/build outputs
 data/
 .git/
 .gitignore
 *.md
 notes-server
+
+# Local environment files and secrets (keep the tracked example only)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+id_rsa*
+id_ed25519*
+*.tfstate

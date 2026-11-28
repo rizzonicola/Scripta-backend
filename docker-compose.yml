@@ -42,7 +42,7 @@ services:
       - notes-data:/data
     stop_grace_period: 40s   # > shutdown graceful del server (30s)
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
       interval: 30s
       timeout: 3s
       retries: 3

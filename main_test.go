@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"html"
@@ -29,6 +30,7 @@ type testEnv struct {
 	repo     *db.RevocationRepo
 	refresh  *db.RefreshTokensRepo
 	path     string
+	sqlDB    *sql.DB
 	settings *db.ServerSettingsRepo
 }
 
@@ -70,7 +72,7 @@ func newEnv(t *testing.T, trustedProxies ...string) *testEnv {
 	}
 	return &testEnv{
 		t: t, srv: srv, users: users, tm: tm, repo: repo, refresh: refresh,
-		path: path, settings: settings,
+		path: path, sqlDB: sqlDB, settings: settings,
 	}
 }
 
@@ -861,5 +863,53 @@ func TestAdminUserSearchRateLimitAndBlocking(t *testing.T) {
 	mario, _ = e.users.GetByID(ctx, mario.ID)
 	if mario == nil || mario.BlockedAt != nil {
 		t.Fatal("utente ancora bloccato")
+	}
+}
+
+func TestLogoutIsRateLimitedByClientIP(t *testing.T) {
+	e := newEnv(t)
+	var finalCode int
+	var finalHeader http.Header
+	for i := 0; i < 21; i++ {
+		finalCode, _, finalHeader = e.do("POST", "/api/v1/auth/logout", "", nil, nil)
+		if i < 20 && finalCode != http.StatusUnauthorized {
+			t.Fatalf("logout %d: status=%d, atteso 401 prima del burst", i+1, finalCode)
+		}
+	}
+	if finalCode != http.StatusTooManyRequests || finalHeader.Get("Retry-After") != "5" {
+		t.Fatalf("limite logout: status=%d Retry-After=%q, atteso 429/5", finalCode, finalHeader.Get("Retry-After"))
+	}
+}
+
+func TestRefreshReturnsServerErrorWhenFamilyRevocationFails(t *testing.T) {
+	e := newEnv(t)
+	_, refresh := e.loginTokens("mario")
+	// Forza il percorso di revoca per versione password obsoleta senza
+	// interrompere GetByHash: il trigger simula un errore persistente UPDATE.
+	if _, err := e.sqlDB.Exec(`UPDATE users SET password_version = password_version + 1 WHERE username = ?`, "mario"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.sqlDB.Exec(`CREATE TRIGGER fail_refresh_family_revoke BEFORE UPDATE OF revoked_at ON refresh_tokens BEGIN SELECT RAISE(ABORT, 'simulated persistence failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	code, body, _ := e.do("POST", "/api/v1/auth/refresh", "", map[string]string{"refresh_token": refresh}, nil)
+	if code != http.StatusInternalServerError || !strings.Contains(string(body), "errore interno") {
+		t.Fatalf("errore revoca non propagato: %d %s", code, body)
+	}
+}
+
+func TestReadyzChecksDatabaseAndHealthzRemainsLiveness(t *testing.T) {
+	e := newEnv(t)
+	if code, body, _ := e.do("GET", "/readyz", "", nil, nil); code != http.StatusOK || !strings.Contains(string(body), `"status":"ready"`) {
+		t.Fatalf("readyz DB disponibile: %d %s", code, body)
+	}
+	if err := e.sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := e.do("GET", "/readyz", "", nil, nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz dopo chiusura DB = %d, atteso 503", code)
+	}
+	if code, _, _ := e.do("GET", "/healthz", "", nil, nil); code != http.StatusOK {
+		t.Fatalf("healthz deve restare liveness indipendente dal DB: %d", code)
 	}
 }

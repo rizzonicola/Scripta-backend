@@ -61,7 +61,7 @@ notes-server/
 │   │   └── maintenance.go           # tombstone purge, vacuum, WAL checkpoint
 │   ├── handlers/                    # auth, sync, settings, notes, admin
 │   ├── httpx/                       # JSON helpers and stable error codes
-│   ├── middleware/                  # JWT, rate limit, CSRF, gzip, headers, timing, IP
+│   ├── middleware/                  # JWT, rate limit, CSRF, gzip, headers, request ID, timing, IP
 │   └── models/                      # API DTOs and protocol capabilities
 ├── scripts/
 │   ├── check-govulncheck.py         # CI vulnerability allowlist
@@ -108,7 +108,8 @@ docker compose up -d --build
 Compose binds the service to `127.0.0.1:8080` only and persists `/data` in the
 `notes-data` volume. Put a TLS-terminating reverse proxy (Cloudflare Tunnel,
 Caddy, nginx) in front of it. The container runs as a non-root user and uses
-`/healthz` as its healthcheck.
+`/readyz` (database ping) as its healthcheck; `/healthz` remains a
+DB-independent liveness probe.
 
 ## Configuration
 
@@ -198,7 +199,8 @@ body, or both:
 
 Revokes the presented access token and/or the refresh-token family. Works even
 when the access token has expired, as long as the refresh token is presented.
-Response: `{"status":"ok"}`. `401` if neither credential is valid.
+Response: `{"status":"ok"}`. `401` if neither credential is valid. Rate limit:
+2 req/s, burst 20 per client IP.
 
 #### `POST /api/v1/auth/logout-all`
 
@@ -385,7 +387,7 @@ no path-traversal risk.
 ### Health
 
 `GET /healthz` and `GET /health` are equivalent liveness endpoints. They always
-return `200` with server metadata:
+return `200` with server metadata and never query the database:
 
 ```json
 {
@@ -404,8 +406,12 @@ return `200` with server metadata:
 }
 ```
 
-There is no separate `/readyz` endpoint. Use `/healthz` for liveness and
-container healthchecks.
+`GET /readyz` is the readiness endpoint. It runs a `PingContext` against the
+database with a 2-second timeout and returns `200 {"status":"ready"}` or a
+generic `503` without leaking database details. Docker and Compose use
+`/readyz` for their healthcheck. In embedded-replica mode the ping verifies the
+local libSQL database only; it does not guarantee that the remote primary is
+reachable or synchronized.
 
 ## Admin dashboard
 
@@ -491,8 +497,11 @@ race tests, and `govulncheck` through `scripts/check-govulncheck.py`.
 - `JWT_TTL` cannot exceed the 30-day revocation retention.
 - Account blocking is checked on every authenticated request, alongside
   revocation and user existence.
-- Login and refresh are rate-limited per client IP; sync and ordering reset are
-  rate-limited per user.
+- Login, refresh and logout are rate-limited per client IP; sync and ordering
+  reset are rate-limited per user.
+- Every response carries a server-generated `X-Request-ID`; slow-request logs
+  include `req=` so responses can be correlated with logs. Inbound values are
+  ignored, preventing log injection or ID spoofing.
 - Forwarding headers are trusted only from `TRUSTED_PROXIES`.
 - Request bodies are size-limited; sync batches are atomic.
 - The service does not terminate TLS. Always deploy it behind HTTPS.

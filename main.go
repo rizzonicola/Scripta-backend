@@ -190,6 +190,22 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(`{"status":"ok","name":"Scripta Notes Server","version":"` + serverVersion + `","architecture":"local-first delta-sync (id-based, last-write-wins, server-stamped cursor)","license":"GPL-3.0","credits":{"database":"github.com/tursodatabase/go-libsql","jwt":"github.com/golang-jwt/jwt/v5","security":"golang.org/x/crypto/bcrypt","uuid":"github.com/google/uuid"},"caps":{"proto":` + strconv.Itoa(models.ServerCaps.Proto) + `}}` + "\n"))
 }
 
+// readyHandler verifica una dipendenza critica con timeout limitato. Non
+// restituisce dettagli DB/replica al chiamante: liveness resta indipendente.
+func readyHandler(sqlDB *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := sqlDB.PingContext(ctx); err != nil {
+			httpx.WriteError(w, http.StatusServiceUnavailable, "servizio non pronto")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{\"status\":\"ready\"}\n"))
+	}
+}
+
 // buildRouter assembla l'intero handler HTTP (rotte + middleware). È separato
 // da main() per poter essere esercitato dai test di integrazione (main_test.go)
 // con un database temporaneo, esattamente come in produzione.
@@ -233,6 +249,9 @@ func buildRouter(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions
 	// limite più permissivo del login evita di penalizzare più dispositivi,
 	// ma impedisce che un singolo IP generi rotazioni a raffica.
 	refreshRateLimit := middleware.RateLimit(2, 20, ips)
+	// Logout resta compatibile con access token scaduto e refresh token, ma
+	// non può essere usato per generare traffico DB illimitato da un singolo IP.
+	logoutRateLimit := middleware.RateLimit(2, 20, ips)
 	sameOrigin := middleware.RequireSameOrigin
 
 	mux := http.NewServeMux()
@@ -261,7 +280,7 @@ func buildRouter(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions
 	mux.Handle("/api/v1/auth/refresh", refreshRateLimit(http.HandlerFunc(authHandler.Refresh)))
 	// Il logout accetta un access token valido oppure il refresh token: deve
 	// chiudere la famiglia anche se l'access token è già scaduto.
-	mux.HandleFunc("/api/v1/auth/logout", authHandler.Logout)
+	mux.Handle("/api/v1/auth/logout", logoutRateLimit(http.HandlerFunc(authHandler.Logout)))
 
 	// --- API protette da JWT ---
 	requireJWT := middleware.RequireJWT(tm, usersRepo)
@@ -275,10 +294,11 @@ func buildRouter(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions
 
 	mux.HandleFunc("/healthz", healthHandler)
 	mux.HandleFunc("/health", healthHandler)
+	mux.HandleFunc("/readyz", readyHandler(sqlDB))
 
 	// Timing è il più esterno: misura l'intera richiesta (comprese Gzip e
 	// SecurityHeaders) e vede il primo WriteHeader così come lo vede il client.
-	return middleware.Timing(middleware.SecurityHeaders(middleware.Gzip(mux))), nil
+	return middleware.RequestID(middleware.Timing(middleware.SecurityHeaders(middleware.Gzip(mux)))), nil
 }
 
 func main() {

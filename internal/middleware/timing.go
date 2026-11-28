@@ -81,8 +81,8 @@ func timing(next http.Handler, slow time.Duration, logf func(format string, args
 		tw.stamp()
 
 		if total := time.Since(start); total >= slow {
-			logf("richiesta lenta: %s %s status=%d totale=%dms recv=%dms bytes_in=%d",
-				r.Method, r.URL.Path, tw.status, total.Milliseconds(), tw.recvDur().Milliseconds(), tw.bytesIn())
+			logf("richiesta lenta: req=%s %s %s status=%d totale=%dms recv=%dms bytes_in=%d",
+				RequestIDFromContext(r.Context()), r.Method, r.URL.Path, tw.status, total.Milliseconds(), tw.recvDur().Milliseconds(), tw.bytesIn())
 		}
 	})
 }

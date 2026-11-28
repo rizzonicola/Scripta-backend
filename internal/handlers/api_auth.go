@@ -170,6 +170,19 @@ func (h *AuthHandler) createRefreshToken(r *http.Request, userID string, passwor
 	return raw, id, expiresAt, nil
 }
 
+// revokeRefreshFamilyOrError garantisce che un fallimento di persistenza
+// della revoca non venga mascherato da una risposta di autenticazione.
+// Nei log si registra solo il contesto operativo e l'errore DB, mai token o
+// credenziali ricevuti dal client.
+func (h *AuthHandler) revokeRefreshFamilyOrError(w http.ResponseWriter, r *http.Request, familyID string, at time.Time, operation string) bool {
+	if err := h.RefreshTokens.RevokeFamily(r.Context(), familyID, at); err != nil {
+		log.Printf("%s: revoca famiglia refresh fallita: %v", operation, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "errore interno")
+		return false
+	}
+	return true
+}
+
 // Refresh gestisce POST /api/v1/auth/refresh. Ruota il refresh token: ogni
 // valore è monouso. Il riuso di un token già ruotato revoca l'intera
 // famiglia, perché significa che una copia è finita nelle mani sbagliate.
@@ -203,9 +216,7 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	if current.RevokedAt != nil || current.ReplacedBy != nil || current.ExpiresAt <= now.UnixMilli() {
 		// Riuso (o token scaduto): la famiglia non è più affidabile.
-		if err := h.RefreshTokens.RevokeFamily(r.Context(), current.FamilyID, now); err != nil {
-			log.Printf("refresh: revoca famiglia dopo riuso fallita: %v", err)
-			httpx.WriteError(w, http.StatusInternalServerError, "errore interno")
+		if !h.revokeRefreshFamilyOrError(w, r, current.FamilyID, now, "refresh dopo riuso") {
 			return
 		}
 		httpx.WriteErrorCode(w, http.StatusUnauthorized, "refresh token non valido", "invalid_grant")
@@ -219,18 +230,24 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if user == nil {
-		_ = h.RefreshTokens.RevokeFamily(r.Context(), current.FamilyID, now)
+		if !h.revokeRefreshFamilyOrError(w, r, current.FamilyID, now, "refresh utente inesistente") {
+			return
+		}
 		httpx.WriteErrorCode(w, http.StatusUnauthorized, "refresh token non valido", "invalid_grant")
 		return
 	}
 	if user.BlockedAt != nil {
-		_ = h.RefreshTokens.RevokeFamily(r.Context(), current.FamilyID, now)
+		if !h.revokeRefreshFamilyOrError(w, r, current.FamilyID, now, "refresh account bloccato") {
+			return
+		}
 		httpx.WriteErrorCode(w, http.StatusForbidden,
 			"account bloccato dall'amministratore", "account_blocked")
 		return
 	}
 	if h.Tokens.IsUserRevoked(current.UserID, time.UnixMilli(current.IssuedAt)) {
-		_ = h.RefreshTokens.RevokeFamily(r.Context(), current.FamilyID, now)
+		if !h.revokeRefreshFamilyOrError(w, r, current.FamilyID, now, "refresh utente revocato") {
+			return
+		}
 		httpx.WriteErrorCode(w, http.StatusUnauthorized, "refresh token non valido", "invalid_grant")
 		return
 	}
@@ -240,7 +257,9 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 	// Il token porta la versione letta al login; se non coincide con quella
 	// corrente, l'intera famiglia non è più affidabile.
 	if current.PasswordVersion == 0 || current.PasswordVersion != user.PasswordVersion {
-		_ = h.RefreshTokens.RevokeFamily(r.Context(), current.FamilyID, now)
+		if !h.revokeRefreshFamilyOrError(w, r, current.FamilyID, now, "refresh versione password obsoleta") {
+			return
+		}
 		httpx.WriteErrorCode(w, http.StatusUnauthorized, "refresh token non valido", "invalid_grant")
 		return
 	}
@@ -267,7 +286,9 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.RefreshTokens.Rotate(r.Context(), current.ID, next, now); err != nil {
 		if errors.Is(err, db.ErrRefreshTokenInactive) {
-			_ = h.RefreshTokens.RevokeFamily(r.Context(), current.FamilyID, now)
+			if !h.revokeRefreshFamilyOrError(w, r, current.FamilyID, now, "refresh rotazione concorrente") {
+				return
+			}
 			httpx.WriteErrorCode(w, http.StatusUnauthorized, "refresh token non valido", "invalid_grant")
 			return
 		}
