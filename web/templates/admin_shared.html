@@ -1,0 +1,337 @@
+{{define "admin-tokens"}}
+<style nonce="{{.Nonce}}">
+  :root {
+    color-scheme: dark;
+    --bg: #0b0f0d;
+    --surface: #111714;
+    --surface-2: #161e1a;
+    --surface-3: #1c2621;
+    --text: #e8f0eb;
+    --text-soft: #c3d0c8;
+    --muted: #93a69c;
+    --border: #26342c;
+    --border-strong: #3a4b42;
+    --accent: #5eead4;
+    --accent-hover: #99f6e4;
+    --accent-soft: #12312c;
+    --accent-ink: #052e2a;
+    --danger: #fca5a5;
+    --danger-hover: #fecaca;
+    --danger-soft: #2a1416;
+    --danger-border: #6b2b31;
+    --success: #86efac;
+    --success-soft: #12251a;
+    --success-border: #28553a;
+    --warning: #fcd34d;
+    --warning-soft: #2a2110;
+    --warning-border: #5c4a1b;
+    --focus: rgba(94, 234, 212, .38);
+    --radius: 12px;
+  }
+  html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f2f5f3;
+    --surface: #ffffff;
+    --surface-2: #edf2ef;
+    --surface-3: #e2e9e5;
+    --text: #17211c;
+    --text-soft: #33443b;
+    --muted: #5d7066;
+    --border: #d4dfd9;
+    --border-strong: #b9c9c0;
+    --accent: #0f766e;
+    --accent-hover: #0b5f59;
+    --accent-soft: #d9f3ee;
+    --accent-ink: #ffffff;
+    --danger: #b42318;
+    --danger-hover: #912018;
+    --danger-soft: #fff1f0;
+    --danger-border: #f3b6af;
+    --success: #067647;
+    --success-soft: #ecfdf3;
+    --success-border: #abefc6;
+    --warning: #a16207;
+    --warning-soft: #fffbeb;
+    --warning-border: #f5d78e;
+    --focus: rgba(15, 118, 110, .26);
+  }
+  * { box-sizing: border-box; }
+  html { min-height: 100%; }
+  body {
+    margin: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, select, textarea { font: inherit; }
+  button { cursor: pointer; }
+  a { color: var(--accent); }
+  ::selection { background: var(--accent); color: var(--accent-ink); }
+  input:focus, select:focus, button:focus-visible, a:focus-visible, summary:focus-visible {
+    outline: 2px solid var(--focus); outline-offset: 2px; border-color: var(--accent);
+  }
+  .brand-mark {
+    position: relative; display: grid; place-items: center;
+    width: 38px; height: 38px; flex: 0 0 auto; border-radius: 11px;
+  }
+  .brand-icon { display: block; width: 100%; height: 100%; border-radius: 11px; }
+  .brand-badge {
+    position: absolute; right: -4px; bottom: -4px;
+    display: grid; place-items: center; width: 17px; height: 15px;
+    border: 2px solid var(--bg); border-radius: 6px;
+    background: var(--accent); color: var(--accent-ink);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9px; font-weight: 700; line-height: 1; letter-spacing: -.04em;
+  }
+  .control { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+  .menu-shell { position: relative; }
+  .menu-trigger {
+    display: inline-flex; align-items: center; justify-content: space-between; gap: 8px;
+    min-height: 32px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--surface); color: var(--text); font-size: 12px; font-weight: 550;
+    white-space: nowrap; cursor: pointer;
+  }
+  .menu-trigger:hover { background: var(--surface-2); border-color: var(--border-strong); }
+  .menu-trigger [data-menu-value] { overflow: hidden; text-overflow: ellipsis; }
+  .menu-chevron {
+    width: 6px; height: 6px; flex: 0 0 auto;
+    border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+    transform: translateY(-1px) rotate(45deg); transition: transform .15s ease;
+  }
+  .menu-trigger[aria-expanded="true"] .menu-chevron { transform: translateY(1px) rotate(225deg); }
+  .menu-popover {
+    position: absolute; top: calc(100% + 6px); right: 0; left: auto; z-index: 60;
+    min-width: 170px; width: max-content; max-width: 260px; margin: 0; padding: 4px;
+    list-style: none; background: var(--surface); border: 1px solid var(--border-strong);
+    border-radius: 10px; box-shadow: 0 16px 40px rgba(0, 0, 0, .32);
+  }
+  .menu-popover[hidden] { display: none; }
+  .menu-option {
+    padding: 7px 9px; border-radius: 6px; color: var(--text); font-size: 12.5px;
+    line-height: 1.3; cursor: pointer; white-space: nowrap; outline: none;
+  }
+  .menu-option:hover, .menu-option:focus { background: var(--surface-2); }
+  .menu-option[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .menu-option[aria-selected="true"]::after { content: "✓"; float: right; margin-left: 18px; color: var(--accent); }
+  .native-select { display: none !important; }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+  }
+</style>
+{{end}}
+
+{{define "brand-mark"}}
+<span class="brand-mark" aria-hidden="true">
+  <svg class="brand-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%" focusable="false">
+    <defs>
+      <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#22272e" />
+        <stop offset="100%" stop-color="#16191d" />
+      </linearGradient>
+      <linearGradient id="tealGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#2dd4bf" />
+        <stop offset="100%" stop-color="#0f766e" />
+      </linearGradient>
+      <linearGradient id="strokeGradLeftUnder" x1="100%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#2dd4bf" />
+        <stop offset="60%" stop-color="#14b8a6" stop-opacity="0.9" />
+        <stop offset="100%" stop-color="#0d9488" stop-opacity="0.35" />
+      </linearGradient>
+      <linearGradient id="metalGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#ffffff" />
+        <stop offset="60%" stop-color="#cbd5e1" />
+        <stop offset="100%" stop-color="#64748b" />
+      </linearGradient>
+      <filter id="dropShadowClean" x="-20%" y="-20%" width="140%" height="140%">
+        <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.45" />
+      </filter>
+    </defs>
+    <rect width="512" height="512" rx="112" fill="url(#bgGrad)" />
+    <g filter="url(#dropShadowClean)">
+      <path d="M 387,387 C 344,362 309,392 324,412 C 339,432 279,437 249,412" fill="none" stroke="url(#strokeGradLeftUnder)" stroke-width="9" stroke-linecap="round" />
+      <g transform="rotate(-45 256 256)">
+        <path d="M 242,50 L 270,50 C 274,50 277,53 277,57 L 275,130 L 237,130 L 235,57 C 235,53 238,50 242,50 Z" fill="url(#tealGrad)" />
+        <path d="M 266,60 L 270,60 C 271,60 272,61 272,62 L 270,180 C 270,183 267,185 264,185 C 262,185 261,183 261,180 L 265,62 C 265,61 265.5,60 266,60 Z" fill="url(#metalGrad)" />
+        <path d="M 237,130 L 275,130 L 272,290 L 240,290 Z" fill="url(#tealGrad)" />
+        <rect x="239" y="290" width="34" height="4" fill="url(#metalGrad)" />
+        <path d="M 240,294 L 272,294 L 267,370 L 245,370 Z" fill="url(#tealGrad)" opacity="0.9" />
+        <line x1="243" y1="315" x2="269" y2="315" stroke="#121517" stroke-width="1.5" opacity="0.3" />
+        <line x1="244" y1="330" x2="268" y2="330" stroke="#121517" stroke-width="1.5" opacity="0.3" />
+        <line x1="244.5" y1="345" x2="267.5" y2="345" stroke="#121517" stroke-width="1.5" opacity="0.3" />
+        <path d="M 245,370 L 267,370 L 263,395 L 249,395 Z" fill="url(#metalGrad)" />
+        <path d="M 249,395 L 263,395 L 256,442 Z" fill="url(#metalGrad)" />
+        <path d="M 249,395 L 256,395 L 256,442 Z" fill="#ffffff" opacity="0.4" />
+        <circle cx="256" cy="410" r="2.5" fill="#16191d" />
+        <line x1="256" y1="412.5" x2="256" y2="442" stroke="#16191d" stroke-width="1.5" stroke-linecap="round" />
+        <circle cx="256" cy="442" r="1.5" fill="#ffffff" />
+        <path d="M 241,55 L 243,130 L 244,290 L 247,370" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" opacity="0.35" />
+        <path d="M 271,55 L 269,130 L 268,290 L 265,370" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="round" opacity="0.4" />
+      </g>
+    </g>
+  </svg>
+  <span class="brand-badge">&gt;_</span>
+</span>
+{{end}}
+
+{{define "admin-common-script"}}
+<script nonce="{{.Nonce}}">
+  var ADMIN_THEME_KEY = 'scripta_admin_theme';
+  var ADMIN_LANG_KEY = 'scripta_admin_lang';
+
+  (function () {
+    try {
+      var stored = localStorage.getItem(ADMIN_THEME_KEY) || 'dark';
+      document.documentElement.setAttribute('data-theme', resolveTheme(stored));
+      var meta = document.querySelector('meta[name="theme-color"]');
+      var bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+      if (meta && bg) meta.setAttribute('content', bg);
+    } catch (e) {
+      document.documentElement.setAttribute('data-theme', 'dark');
+    }
+  })();
+
+  function detectSystemLang() {
+    var nav = (navigator.language || navigator.userLanguage || 'en').toLowerCase();
+    if (nav.indexOf('it') === 0) return 'it';
+    if (nav.indexOf('fr') === 0) return 'fr';
+    return 'en';
+  }
+
+  function resolveLang(pref, dict) {
+    if (!pref || pref === 'auto') return detectSystemLang();
+    return dict[pref] ? pref : detectSystemLang();
+  }
+
+  function resolveTheme(pref) {
+    if (pref === 'light' || pref === 'dark') return pref;
+    var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    return dark ? 'dark' : 'light';
+  }
+
+  function applyTheme(pref) {
+    var theme = resolveTheme(pref);
+    document.documentElement.setAttribute('data-theme', theme);
+    var meta = document.querySelector('meta[name="theme-color"]');
+    var bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+    if (meta && bg) meta.setAttribute('content', bg);
+  }
+
+  function closeCustomSelect(root, refocus) {
+    var trigger = root.querySelector('.menu-trigger');
+    var list = root.querySelector('.menu-popover');
+    if (!trigger || !list) return;
+    var wasOpen = !list.hidden;
+    list.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    if (refocus && wasOpen) trigger.focus();
+  }
+
+  function closeAllCustomSelects(except) {
+    document.querySelectorAll('.custom-select').forEach(function (root) {
+      if (root !== except) closeCustomSelect(root, false);
+    });
+  }
+
+  function syncCustomSelect(select) {
+    var root = select.closest('.custom-select');
+    if (!root) return;
+    var options = root.querySelectorAll('.menu-option');
+    var current = null;
+    options.forEach(function (option) {
+      var selected = option.getAttribute('data-value') === select.value;
+      option.setAttribute('aria-selected', selected ? 'true' : 'false');
+      option.tabIndex = selected ? 0 : -1;
+      if (selected) current = option;
+    });
+    var label = root.querySelector('[data-menu-value]');
+    if (label && current) label.textContent = current.textContent.trim();
+  }
+
+  function selectCustomOption(root, select, option) {
+    if (!option) return;
+    select.value = option.getAttribute('data-value');
+    syncCustomSelect(select);
+    closeCustomSelect(root, true);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function openCustomSelect(root) {
+    closeAllCustomSelects(root);
+    var trigger = root.querySelector('.menu-trigger');
+    var list = root.querySelector('.menu-popover');
+    if (!trigger || !list) return;
+    list.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    var selected = list.querySelector('[aria-selected="true"]') || list.querySelector('.menu-option');
+    if (selected) selected.focus();
+  }
+
+  function initCustomSelect(select) {
+    var root = select.closest('.custom-select');
+    if (!root) return;
+    var trigger = root.querySelector('.menu-trigger');
+    var list = root.querySelector('.menu-popover');
+    var options = Array.prototype.slice.call(root.querySelectorAll('.menu-option'));
+    if (!trigger || !list || !options.length) return;
+
+    trigger.addEventListener('click', function () {
+      if (list.hidden) openCustomSelect(root);
+      else closeCustomSelect(root, true);
+    });
+    trigger.addEventListener('keydown', function (ev) {
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        openCustomSelect(root);
+      }
+    });
+    options.forEach(function (option, index) {
+      option.addEventListener('click', function () {
+        selectCustomOption(root, select, option);
+      });
+      option.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          selectCustomOption(root, select, option);
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeCustomSelect(root, true);
+        } else if (ev.key === 'Tab') {
+          closeCustomSelect(root, false);
+        } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          var step = ev.key === 'ArrowDown' ? 1 : -1;
+          options[(index + step + options.length) % options.length].focus();
+        } else if (ev.key === 'Home' || ev.key === 'End') {
+          ev.preventDefault();
+          options[ev.key === 'Home' ? 0 : options.length - 1].focus();
+        }
+      });
+    });
+    syncCustomSelect(select);
+  }
+
+  function initCustomSelectDismissal() {
+    document.addEventListener('click', function (ev) {
+      document.querySelectorAll('.custom-select').forEach(function (root) {
+        if (!root.contains(ev.target)) closeCustomSelect(root, false);
+      });
+    });
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape') closeAllCustomSelects(null);
+    });
+  }
+
+  function watchSystemTheme() {
+    if (!window.matchMedia) return;
+    var query = window.matchMedia('(prefers-color-scheme: dark)');
+    var onChange = function () {
+      if ((localStorage.getItem(ADMIN_THEME_KEY) || 'dark') === 'auto') applyTheme('auto');
+    };
+    if (query.addEventListener) query.addEventListener('change', onChange);
+  }
+</script>
+{{end}}
