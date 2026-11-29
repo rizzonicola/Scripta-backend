@@ -115,13 +115,11 @@ func (l *keyedRateLimiter) allow(key string) bool {
 	e, ok := l.entries[key]
 	if !ok {
 		if len(l.entries) >= maxRateLimitEntries {
-			// Un tentativo di espandere ulteriormente la mappa non deve
-			// trasformarsi in crescita memoria illimitata.
-			l.pruneLocked(now)
-			if len(l.entries) >= maxRateLimitEntries {
-				l.mu.Unlock()
-				return false
-			}
+			// Il prune periodico (sopra) è l'unico punto di scansione:
+			// ripeterlo qui a ogni chiave nuova sarebbe O(n) sotto lock.
+			// Se il cap è pieno prima del prossimo prune, si rifiuta.
+			l.mu.Unlock()
+			return false
 		}
 		e = &rateLimitEntry{tokens: l.burst, lastSeen: now}
 		l.entries[key] = e
