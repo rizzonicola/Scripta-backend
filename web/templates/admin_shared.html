@@ -1,3 +1,5 @@
+{{define "theme-color-meta"}}<meta name="theme-color" content="#16191d" />{{end}}
+
 {{define "admin-tokens"}}
 <style nonce="{{.Nonce}}">
   :root {
@@ -26,6 +28,7 @@
     --warning-soft: #2a2110;
     --warning-border: #5c4a1b;
     --focus: rgba(45, 212, 191, .38);
+    --scrim: rgba(9, 12, 16, .72);
     --radius: 12px;
   }
   html[data-theme="light"] {
@@ -54,6 +57,7 @@
     --warning-soft: #fffbeb;
     --warning-border: #f5d78e;
     --focus: rgba(15, 118, 110, .26);
+    --scrim: rgba(9, 12, 16, .72);
   }
   * { box-sizing: border-box; }
   html { min-height: 100%; }
