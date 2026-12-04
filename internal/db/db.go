@@ -153,8 +153,10 @@ func OpenWithConfig(cfg Config) (*sql.DB, error) {
 		return closeOnError(fmt.Errorf("ping libsql: %w", err))
 	}
 	if cfg.PrimaryURL != "" {
-		// libSQL ha creato la replica: applica 0600 al file appena creato.
-		if err := secureExistingDBFile(cfg.Path); err != nil {
+		// libSQL ha creato la replica: applica 0600 al file e ai sidecar
+		// (WAL/shm/indice WAL), che libSQL crea 0644. In locale SQLite li
+		// crea già con i permessi del DB.
+		if err := secureReplicaDBFiles(cfg.Path); err != nil {
 			return closeOnError(err)
 		}
 	}
@@ -210,6 +212,21 @@ func secureDBFile(path string) error {
 // come errore (il file deve esistere dopo l'apertura della replica).
 func secureExistingDBFile(path string) error {
 	return secureDBFileAt(path, false)
+}
+
+// secureReplicaDBFiles protegge la replica e i file collaterali creati da
+// libSQL. I sidecar possono contenere pagine di dati non ancora checkpointate:
+// senza questo passo resterebbero 0644 anche se il DB principale è 0600.
+func secureReplicaDBFiles(path string) error {
+	if err := secureExistingDBFile(path); err != nil {
+		return err
+	}
+	for _, sidecar := range []string{"-wal", "-shm", "-journal", "-client_wal_index"} {
+		if err := secureExistingDBFile(path + sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func secureDBFileAt(path string, create bool) error {
