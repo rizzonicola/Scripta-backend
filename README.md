@@ -376,10 +376,14 @@ Response `200`:
 ```
 Content-Type: text/markdown; charset=utf-8
 Content-Disposition: attachment; filename="Meeting.md"
+                         filename*=UTF-8''Meeting.md
 ```
 
-The filename is derived from the note title with characters invalid in
-filenames removed; if nothing remains, `nota` is used. Errors: `400` (missing
+The filename is derived from the note title: path separators, quotes and
+characters invalid in filenames are replaced with `-`, while control
+characters are removed. `filename*` carries the UTF-8 name for clients that
+support RFC 5987; the legacy `filename` parameter remains available. If
+nothing remains, `nota` is used. Errors: `400` (missing
 `id`), `401`, `404` (not found, owned by another user, or deleted), `405`,
 `500`. Since note content is a database column, there is no filesystem path and
 no path-traversal risk.
