@@ -3,6 +3,7 @@ package db
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -66,5 +67,46 @@ func TestValidatePrimaryURL(t *testing.T) {
 		if err := validatePrimaryURL(raw); err == nil {
 			t.Errorf("%s accettato", raw)
 		}
+	}
+}
+
+func TestValidatePrimaryURLErrorsDoNotExposeCredentialsOrQuery(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		secret string
+	}{
+		{
+			name:   "userinfo",
+			raw:    "https://operator:very-secret@example.turso.io",
+			secret: "very-secret",
+		},
+		{
+			name:   "query",
+			raw:    "https://example.turso.io?token=query-secret",
+			secret: "query-secret",
+		},
+		{
+			name:   "parse error",
+			raw:    "https://operator:parse-secret@[::1",
+			secret: "parse-secret",
+		},
+		{
+			name:   "insecure transport",
+			raw:    "http://example.com/path/embedded-secret",
+			secret: "embedded-secret",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validatePrimaryURL(tc.raw)
+			if err == nil {
+				t.Fatal("URL non valido accettato")
+			}
+			if strings.Contains(err.Error(), tc.secret) || strings.Contains(err.Error(), tc.raw) {
+				t.Fatalf("errore contiene dati dell'URL: %q", err)
+			}
+		})
 	}
 }

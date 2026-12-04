@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -62,6 +63,13 @@ var pragmaStatements = []string{
 	"PRAGMA foreign_keys=ON;",    // integrità referenziale (cascade su cancellazione utente)
 }
 
+// replicaPragmaStatements è il sottoinsieme accettato dal connector embedded
+// replica: journal_mode, synchronous e busy_timeout sono gestiti da libSQL e
+// il connector rifiuta di modificarli ("unsupported statement").
+var replicaPragmaStatements = []string{
+	"PRAGMA foreign_keys=ON;", // integrità referenziale (cascade su cancellazione utente)
+}
+
 // Open apre (creando se necessario) il DB SQLite locale tramite il driver
 // libSQL, con i PRAGMA ottimizzati per un server a bassa/media concorrenza.
 // È la firma "semplice", equivalente a OpenWithConfig(Config{Path: path}):
@@ -86,7 +94,14 @@ func OpenWithConfig(cfg Config) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(cfg.Path), 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir data dir: %w", err)
 	}
-	if err := secureDBFile(cfg.Path); err != nil {
+	// In modalità embedded replica il file deve crearlo libSQL: un file vuoto
+	// preesistente non ha il wal_index e la replica non si avvia. In modalità
+	// locale creiamo e proteggiamo subito il file.
+	if cfg.PrimaryURL == "" {
+		if err := secureDBFile(cfg.Path); err != nil {
+			return nil, err
+		}
+	} else if err := secureExistingDBFile(cfg.Path); err != nil {
 		return nil, err
 	}
 
@@ -100,7 +115,7 @@ func OpenWithConfig(cfg Config) (*sql.DB, error) {
 	if rawConnector != nil {
 		// Modalità embedded replica: pieno controllo sul Connector, i PRAGMA
 		// vengono garantiti su ogni connessione fisica del pool.
-		conn = sql.OpenDB(wrapWithPragmas(rawConnector, pragmaStatements))
+		conn = sql.OpenDB(wrapWithPragmas(rawConnector, replicaPragmaStatements))
 		if maxOpen <= 0 {
 			// Le scritture vengono comunque instradate al primario remoto:
 			// più lettori possono servire la replica locale in parallelo.
@@ -135,6 +150,12 @@ func OpenWithConfig(cfg Config) (*sql.DB, error) {
 
 	if err := conn.Ping(); err != nil {
 		return closeOnError(fmt.Errorf("ping libsql: %w", err))
+	}
+	if cfg.PrimaryURL != "" {
+		// libSQL ha creato la replica: applica 0600 al file appena creato.
+		if err := secureExistingDBFile(cfg.Path); err != nil {
+			return closeOnError(err)
+		}
 	}
 
 	// Verifica esplicita: se foreign_keys non risulta attivo, meglio non
@@ -178,8 +199,26 @@ func OpenWithConfig(cfg Config) (*sql.DB, error) {
 // piantato al posto del DB blocchi l'avvio prima ancora del controllo
 // fstat sul tipo di file.
 func secureDBFile(path string) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	return secureDBFileAt(path, true)
+}
+
+// secureExistingDBFile protegge il file se esiste, senza crearlo: in modalità
+// embedded replica la creazione spetta a libSQL, che rifiuta un file vuoto
+// preesistente privo di wal_index.
+func secureExistingDBFile(path string) error {
+	return secureDBFileAt(path, false)
+}
+
+func secureDBFileAt(path string, create bool) error {
+	flags := os.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	if create {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(path, flags, 0o600)
 	if err != nil {
+		if !create && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return fmt.Errorf("db: apri %s (symlink rifiutato): %w", path, err)
 	}
 	info, err := f.Stat()
@@ -207,18 +246,21 @@ func secureDBFile(path string) error {
 func validatePrimaryURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("URL primario non valido: %w", err)
+		// url.Parse include spesso la stringa originale nell'errore. Non
+		// propagarla: TURSO_SYNC_URL potrebbe contenere credenziali inserite
+		// accidentalmente e gli errori di apertura vengono riportati nei log.
+		return fmt.Errorf("URL primario non valido")
 	}
 	if u.Host == "" {
-		return fmt.Errorf("URL primario %q non valido: host mancante", raw)
+		return fmt.Errorf("URL primario non valido: host mancante")
 	}
 	// Credenziali, query e fragment non servono al driver e finirebbero nei
 	// log o nella configurazione: il token viaggia separato in TURSO_AUTH_TOKEN.
 	if u.User != nil {
-		return fmt.Errorf("URL primario %q non valido: credenziali nell'URL non ammesse", raw)
+		return fmt.Errorf("URL primario non valido: credenziali nell'URL non ammesse")
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("URL primario %q non valido: query e fragment non ammessi", raw)
+		return fmt.Errorf("URL primario non valido: query e fragment non ammessi")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "libsql", "https", "wss":
@@ -228,9 +270,9 @@ func validatePrimaryURL(raw string) error {
 		if host == "localhost" || host == "127.0.0.1" || host == "::1" {
 			return nil
 		}
-		return fmt.Errorf("URL primario %q non sicuro: usare libsql:// o https:// (http è ammesso solo su loopback)", raw)
+		return fmt.Errorf("URL primario non sicuro: usare libsql:// o https:// (http è ammesso solo su loopback)")
 	default:
-		return fmt.Errorf("URL primario %q: schema %q non supportato", raw, u.Scheme)
+		return fmt.Errorf("URL primario: schema %q non supportato", u.Scheme)
 	}
 }
 
@@ -1144,17 +1186,19 @@ func userIDInPrimaryKey(conn *sql.DB, table string) (bool, error) {
 
 // migrateCompositePrimaryKeys porta notes/folders dalla PK globale su id alla
 // PK composita (user_id, id). SQLite non supporta ALTER TABLE per cambiare una
-// chiave primaria: serve ricostruire la tabella. L'operazione è transazionale
-// (un crash lascia intatta la tabella originale) e copia tutte le colonne già
-// migrate; non introduce FOREIGN KEY, quindi non esegue foreign_key_check sui
-// dati storici. Gli indici vengono ricreati subito e i trigger vengono
+// chiave primaria: serve ricostruire la tabella. L'operazione è transazionale:
+// gli eventuali orfani vengono prima copiati in archivi additivi senza FK e
+// poi esclusi dalle tabelle attive, che mantengono il vincolo verso users(id).
+// Un errore/riavvio prima del commit lascia intatta la tabella originale e non
+// un archivio parziale. Gli indici vengono ricreati subito e i trigger vengono
 // ricreati da addOwnershipTriggers/addFolderCycleTriggers al passo successivo
 // (DROP TABLE li elimina insieme alla tabella).
 type compositePKSpec struct {
-	table   string
-	columns string
-	create  string
-	indexes []string
+	table              string
+	columns            string
+	create             string
+	orphanBackupCreate string
+	indexes            []string
 }
 
 func migrateCompositePrimaryKeys(conn *sql.DB) error {
@@ -1163,6 +1207,16 @@ func migrateCompositePrimaryKeys(conn *sql.DB) error {
 			table:   "folders",
 			columns: "id, user_id, name, parent_id, updated_at, synced_at, deleted_at",
 			create:  `CREATE TABLE folders__composite_pk ` + foldersTableColumns,
+			orphanBackupCreate: `CREATE TABLE %s (
+				id         TEXT NOT NULL,
+				user_id    TEXT NOT NULL,
+				name       TEXT NOT NULL,
+				parent_id  TEXT,
+				updated_at INTEGER NOT NULL,
+				synced_at  INTEGER NOT NULL DEFAULT 0,
+				deleted_at INTEGER,
+				PRIMARY KEY (user_id, id)
+			)`,
 			indexes: []string{
 				createFoldersParentIndex,
 				createFoldersDeletedAtIndex,
@@ -1173,6 +1227,21 @@ func migrateCompositePrimaryKeys(conn *sql.DB) error {
 			table:   "notes",
 			columns: "id, user_id, title, content, folder_id, is_favorite, is_pinned, order_index, created_at, updated_at, synced_at, deleted_at",
 			create:  `CREATE TABLE notes__composite_pk ` + notesTableColumns,
+			orphanBackupCreate: `CREATE TABLE %s (
+				id          TEXT NOT NULL,
+				user_id     TEXT NOT NULL,
+				title       TEXT NOT NULL DEFAULT '',
+				content     TEXT NOT NULL DEFAULT '',
+				folder_id   TEXT,
+				is_favorite INTEGER NOT NULL DEFAULT 0,
+				is_pinned   INTEGER NOT NULL DEFAULT 0,
+				order_index INTEGER NOT NULL DEFAULT 0,
+				created_at  INTEGER NOT NULL DEFAULT 0,
+				updated_at  INTEGER NOT NULL,
+				synced_at   INTEGER NOT NULL DEFAULT 0,
+				deleted_at  INTEGER,
+				PRIMARY KEY (user_id, id)
+			)`,
 			indexes: []string{
 				createNotesFolderIndex,
 				createNotesDeletedAtIndex,
@@ -1197,13 +1266,36 @@ func migrateCompositePrimaryKeys(conn *sql.DB) error {
 	return nil
 }
 
-func rebuildWithCompositePK(conn *sql.DB, s compositePKSpec) error {
+func rebuildWithCompositePK(conn *sql.DB, s compositePKSpec) (retErr error) {
 	tmp := s.table + "__composite_pk"
 	tx, err := conn.Begin()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			rollbackErr = fmt.Errorf("rollback rebuild %s: %w", s.table, rollbackErr)
+			if retErr == nil {
+				retErr = rollbackErr
+			} else {
+				retErr = errors.Join(retErr, rollbackErr)
+			}
+		}
+	}()
+
+	// Le versioni storiche potevano lasciare righe orfane quando
+	// foreign_keys era disattivato sulla connessione. La tabella nuova
+	// mantiene correttamente il vincolo users(id): prima del rebuild
+	// archiviamo quindi, nella stessa transazione, tutte le righe prive di
+	// proprietario. L'archivio non ha FK verso users e conserva i valori
+	// originali; non viene letto dal protocollo applicativo.
+	archived, backupTable, err := archiveOrphanRows(tx, s)
+	if err != nil {
+		return err
+	}
+	if archived > 0 {
+		log.Printf("migrazione: %s: archiviate %d righe senza utente in %s; escluse dalla tabella attiva", s.table, archived, backupTable)
+	}
 
 	if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + tmp); err != nil {
 		return err
@@ -1211,7 +1303,9 @@ func rebuildWithCompositePK(conn *sql.DB, s compositePKSpec) error {
 	if _, err := tx.Exec(s.create); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO ` + tmp + ` (` + s.columns + `) SELECT ` + s.columns + ` FROM ` + s.table); err != nil {
+	// Solo le righe con un proprietario esistente possono entrare nella
+	// nuova tabella, che conserva la FK users(id) e la PK composita.
+	if _, err := tx.Exec(`INSERT INTO ` + tmp + ` (` + s.columns + `) SELECT ` + s.columns + ` FROM ` + s.table + ` AS source WHERE EXISTS (SELECT 1 FROM users WHERE users.id = source.user_id)`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DROP TABLE ` + s.table); err != nil {
@@ -1226,6 +1320,68 @@ func rebuildWithCompositePK(conn *sql.DB, s compositePKSpec) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// sqlQueryRower è l'interfaccia minima condivisa da *sql.DB e *sql.Tx per
+// cercare un nome tabella libero senza eseguire DDL dinamica da input esterno.
+type sqlQueryRower interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// nextAvailableTableName restituisce base o il primo suffisso numerico libero.
+// Il confronto non distingue maiuscole/minuscole, come gli identificatori SQLite,
+// per non collidere con backup legacy/orfani già presenti nel database.
+func nextAvailableTableName(queryer sqlQueryRower, base string) (string, error) {
+	for suffix := 1; ; suffix++ {
+		name := base
+		if suffix > 1 {
+			name = fmt.Sprintf("%s_%d", base, suffix)
+		}
+		var exists int
+		if err := queryer.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ? COLLATE NOCASE)`, name).Scan(&exists); err != nil {
+			return "", fmt.Errorf("verifica nome tabella %s: %w", name, err)
+		}
+		if exists == 0 {
+			return name, nil
+		}
+	}
+}
+
+// archiveOrphanRows copia le righe senza proprietario in una tabella
+// additiva priva di FK. La copia e il rebuild vengono committati insieme:
+// qualunque errore lascia intatta la tabella sorgente e non un archivio
+// parziale. Il nome libero evita collisioni con backup preesistenti.
+func archiveOrphanRows(tx *sql.Tx, s compositePKSpec) (int64, string, error) {
+	var count int64
+	countQuery := `SELECT COUNT(*) FROM ` + s.table + ` AS source WHERE NOT EXISTS (SELECT 1 FROM users WHERE users.id = source.user_id)`
+	if err := tx.QueryRow(countQuery).Scan(&count); err != nil {
+		return 0, "", fmt.Errorf("conteggio righe senza proprietario in %s: %w", s.table, err)
+	}
+	if count == 0 {
+		return 0, "", nil
+	}
+
+	backupTable, err := nextAvailableTableName(tx, s.table+"_orphans_backup")
+	if err != nil {
+		return 0, "", err
+	}
+	createBackup := fmt.Sprintf(s.orphanBackupCreate, backupTable)
+	if _, err := tx.Exec(createBackup); err != nil {
+		return 0, "", fmt.Errorf("creazione archivio %s: %w", backupTable, err)
+	}
+	copyQuery := `INSERT INTO ` + backupTable + ` (` + s.columns + `) SELECT ` + s.columns + ` FROM ` + s.table + ` AS source WHERE NOT EXISTS (SELECT 1 FROM users WHERE users.id = source.user_id)`
+	result, err := tx.Exec(copyQuery)
+	if err != nil {
+		return 0, "", fmt.Errorf("archiviazione righe senza proprietario da %s: %w", s.table, err)
+	}
+	copied, err := result.RowsAffected()
+	if err != nil {
+		return 0, "", fmt.Errorf("conteggio righe archiviate da %s: %w", s.table, err)
+	}
+	if copied != count {
+		return 0, "", fmt.Errorf("archivio %s incompleto: copiate %d righe su %d", backupTable, copied, count)
+	}
+	return copied, backupTable, nil
 }
 
 // tableColumns restituisce l'insieme dei nomi colonna di una tabella.
@@ -1269,9 +1425,13 @@ func quarantineLegacyNotesTable(conn *sql.DB) error {
 		return nil
 	}
 
-	if _, err := conn.Exec(`ALTER TABLE notes RENAME TO notes_legacy_backup`); err != nil {
-		return fmt.Errorf("rename notes -> notes_legacy_backup: %w", err)
+	backupTable, err := nextAvailableTableName(conn, "notes_legacy_backup")
+	if err != nil {
+		return err
 	}
-	log.Println("migrazione: rilevato schema 'notes' legacy path-based, rinominato in 'notes_legacy_backup' (dati preservati, non più in uso). Il nuovo schema ID-based (folders/notes) viene creato da zero.")
+	if _, err := conn.Exec(`ALTER TABLE notes RENAME TO ` + backupTable); err != nil {
+		return fmt.Errorf("rename notes -> %s: %w", backupTable, err)
+	}
+	log.Printf("migrazione: rilevato schema 'notes' legacy path-based, rinominato in '%s' (dati preservati, non più in uso). Il nuovo schema ID-based (folders/notes) viene creato da zero.", backupTable)
 	return nil
 }
