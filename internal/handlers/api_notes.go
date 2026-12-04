@@ -69,18 +69,18 @@ func (h *NotesHandler) DownloadMarkdown(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	filename := sanitizeFilename(note.Title)
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	w.Header().Set("Content-Disposition", markdownContentDisposition(filename))
+	w.Header().Set("Content-Disposition", markdownContentDisposition(note.Title))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(note.Content))
 }
 
 // markdownContentDisposition conserva il parametro filename esistente per i
 // client meno recenti e aggiunge filename* UTF-8 secondo RFC 5987/6266 per i
-// client che supportano i nomi file internazionali.
-func markdownContentDisposition(filename string) string {
-	filename += ".md"
+// client che supportano i nomi file internazionali. Sanitizza qui il titolo,
+// così nessun chiamante può interpolare input grezzo nell'header.
+func markdownContentDisposition(title string) string {
+	filename := sanitizeFilename(title) + ".md"
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, filename, encodeRFC5987(filename))
 }
 

@@ -204,10 +204,12 @@ func TestRebuildWithCompositePKRollsBackArchiveOnFailure(t *testing.T) {
 	defer conn.Close()
 
 	spec := compositePKSpec{
-		table:              "folders",
-		columns:            "id, user_id, name, parent_id, updated_at, synced_at, deleted_at",
-		create:             `CREATE TABLE folders__composite_pk (id TEXT, user_id TEXT NOT NULL REFERENCES users(id), name TEXT, parent_id TEXT, updated_at INTEGER, synced_at INTEGER, deleted_at INTEGER, PRIMARY KEY(user_id,id)) BROKEN`,
-		orphanBackupCreate: `CREATE TABLE %s (id TEXT NOT NULL, user_id TEXT NOT NULL, name TEXT NOT NULL, parent_id TEXT, updated_at INTEGER NOT NULL, synced_at INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, PRIMARY KEY(user_id,id))`,
+		table:      "folders",
+		columns:    "id, user_id, name, parent_id, updated_at, synced_at, deleted_at",
+		columnsDDL: foldersTableColumns,
+		// Fallisce dopo la creazione e la copia dell'archivio, così il test
+		// verifica che il rollback rimuova anche l'archivio.
+		indexes: []string{`CREATE INDEX broken_index ON folders(no_such_column)`},
 	}
 	if err := rebuildWithCompositePK(conn, spec); err == nil {
 		t.Fatal("rebuild con DDL non valida atteso fallire")

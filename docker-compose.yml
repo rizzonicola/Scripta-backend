@@ -41,12 +41,7 @@ services:
     volumes:
       - notes-data:/data
     stop_grace_period: 40s   # > shutdown graceful del server (30s)
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- \"http://127.0.0.1:$${PORT:-8080}/readyz\" || exit 1"]
-      interval: 30s
-      timeout: 3s
-      retries: 3
-      start_period: 5s
+    # healthcheck ereditato dall'immagine (Dockerfile): stessa soglia, stesso PORT.
 
 volumes:
   notes-data:

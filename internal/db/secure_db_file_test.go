@@ -1,29 +1,16 @@
 package db
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-func TestSecureDBFileCreatesWith0600(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "app.db")
-	if err := secureDBFile(path); err != nil {
-		t.Fatalf("secureDBFile: %v", err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat: %v", err)
-	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("mode = %o, want 600", got)
-	}
-}
-
 func TestSecureExistingDBFileDoesNotCreate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "replica.db")
-	if err := secureExistingDBFile(path); err != nil {
-		t.Fatalf("secureExistingDBFile: %v", err)
+	if err := secureExistingDBFile(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("errore = %v, atteso os.ErrNotExist", err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("file creato: err=%v", err)

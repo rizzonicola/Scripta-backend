@@ -33,7 +33,7 @@ func TestSanitizeFilenameFallbackAndUnicode(t *testing.T) {
 }
 
 func TestMarkdownContentDispositionAddsRFC5987Filename(t *testing.T) {
-	got := markdownContentDisposition(sanitizeFilename("Réunion — 日本"))
+	got := markdownContentDisposition("Réunion — 日本")
 	if !strings.Contains(got, `filename="Réunion — 日本.md"`) {
 		t.Fatalf("filename legacy non preservato: %q", got)
 	}
@@ -44,8 +44,7 @@ func TestMarkdownContentDispositionAddsRFC5987Filename(t *testing.T) {
 }
 
 func TestMarkdownContentDispositionKeepsSanitizedHeaderSafe(t *testing.T) {
-	filename := sanitizeFilename("Riunione\r\n\"x\"; bad")
-	got := markdownContentDisposition(filename)
+	got := markdownContentDisposition("Riunione\r\n\"x\"; bad")
 	if strings.ContainsAny(got, "\r\n") || strings.Contains(got, `"x"`) {
 		t.Fatalf("header contiene input non sanificato: %q", got)
 	}

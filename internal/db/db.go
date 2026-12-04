@@ -56,19 +56,19 @@ type Config struct {
 // sola all'apertura: con MaxOpenConns > 1, ogni nuova connessione aperta dal
 // pool passerebbe altrimenti con foreign_keys/synchronous/busy_timeout ai
 // valori di default di libSQL.
+const foreignKeysPragma = "PRAGMA foreign_keys=ON;" // integrità referenziale (cascade su cancellazione utente)
+
 var pragmaStatements = []string{
 	"PRAGMA busy_timeout=5000;",  // attende fino a 5s prima di "database is locked"
 	"PRAGMA journal_mode=WAL;",   // lettori non bloccano lo scrittore (e viceversa)
 	"PRAGMA synchronous=NORMAL;", // sicuro in WAL, fsync solo ai checkpoint
-	"PRAGMA foreign_keys=ON;",    // integrità referenziale (cascade su cancellazione utente)
+	foreignKeysPragma,
 }
 
 // replicaPragmaStatements è il sottoinsieme accettato dal connector embedded
 // replica: journal_mode, synchronous e busy_timeout sono gestiti da libSQL e
 // il connector rifiuta di modificarli ("unsupported statement").
-var replicaPragmaStatements = []string{
-	"PRAGMA foreign_keys=ON;", // integrità referenziale (cascade su cancellazione utente)
-}
+var replicaPragmaStatements = []string{foreignKeysPragma}
 
 // Open apre (creando se necessario) il DB SQLite locale tramite il driver
 // libSQL, con i PRAGMA ottimizzati per un server a bassa/media concorrenza.
@@ -101,7 +101,8 @@ func OpenWithConfig(cfg Config) (*sql.DB, error) {
 		if err := secureDBFile(cfg.Path); err != nil {
 			return nil, err
 		}
-	} else if err := secureExistingDBFile(cfg.Path); err != nil {
+	} else if err := secureExistingDBFile(cfg.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// In replica il file può non esistere ancora: lo crea libSQL.
 		return nil, err
 	}
 
@@ -204,7 +205,9 @@ func secureDBFile(path string) error {
 
 // secureExistingDBFile protegge il file se esiste, senza crearlo: in modalità
 // embedded replica la creazione spetta a libSQL, che rifiuta un file vuoto
-// preesistente privo di wal_index.
+// preesistente privo di wal_index. Se il file manca restituisce os.ErrNotExist,
+// così il chiamante pre-apertura può ignorarlo e quello post-Ping lo tratta
+// come errore (il file deve esistere dopo l'apertura della replica).
 func secureExistingDBFile(path string) error {
 	return secureDBFileAt(path, false)
 }
@@ -216,9 +219,6 @@ func secureDBFileAt(path string, create bool) error {
 	}
 	f, err := os.OpenFile(path, flags, 0o600)
 	if err != nil {
-		if !create && errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
 		return fmt.Errorf("db: apri %s (symlink rifiutato): %w", path, err)
 	}
 	info, err := f.Stat()
@@ -434,11 +434,15 @@ func newLocalConnector(dsn string) (driver.Connector, error) {
 // questo lo schema è diviso in statement singoli, eseguiti in sequenza.
 // Colonne condivise fra la creazione iniziale delle tabelle e la loro
 // ricostruzione durante la migrazione alla chiave primaria composita: un solo
-// punto da aggiornare quando lo schema cambia.
+// punto da aggiornare quando lo schema cambia. La clausola FK verso users è un
+// letterale unico, così l'archivio orfani può rimuoverla senza duplicare lo
+// schema.
+const userIDForeignKey = " REFERENCES users(id) ON DELETE CASCADE"
+
 const (
 	foldersTableColumns = `(
 		id         TEXT NOT NULL,
-		user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		user_id    TEXT NOT NULL` + userIDForeignKey + `,
 		name       TEXT NOT NULL,
 		parent_id  TEXT,
 		updated_at INTEGER NOT NULL,
@@ -449,7 +453,7 @@ const (
 
 	notesTableColumns = `(
 		id          TEXT NOT NULL,
-		user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		user_id     TEXT NOT NULL` + userIDForeignKey + `,
 		title       TEXT NOT NULL DEFAULT '',
 		content     TEXT NOT NULL DEFAULT '',
 		folder_id   TEXT,
@@ -1194,29 +1198,18 @@ func userIDInPrimaryKey(conn *sql.DB, table string) (bool, error) {
 // ricreati da addOwnershipTriggers/addFolderCycleTriggers al passo successivo
 // (DROP TABLE li elimina insieme alla tabella).
 type compositePKSpec struct {
-	table              string
-	columns            string
-	create             string
-	orphanBackupCreate string
-	indexes            []string
+	table      string
+	columns    string
+	columnsDDL string
+	indexes    []string
 }
 
 func migrateCompositePrimaryKeys(conn *sql.DB) error {
 	specs := []compositePKSpec{
 		{
-			table:   "folders",
-			columns: "id, user_id, name, parent_id, updated_at, synced_at, deleted_at",
-			create:  `CREATE TABLE folders__composite_pk ` + foldersTableColumns,
-			orphanBackupCreate: `CREATE TABLE %s (
-				id         TEXT NOT NULL,
-				user_id    TEXT NOT NULL,
-				name       TEXT NOT NULL,
-				parent_id  TEXT,
-				updated_at INTEGER NOT NULL,
-				synced_at  INTEGER NOT NULL DEFAULT 0,
-				deleted_at INTEGER,
-				PRIMARY KEY (user_id, id)
-			)`,
+			table:      "folders",
+			columns:    "id, user_id, name, parent_id, updated_at, synced_at, deleted_at",
+			columnsDDL: foldersTableColumns,
 			indexes: []string{
 				createFoldersParentIndex,
 				createFoldersDeletedAtIndex,
@@ -1224,24 +1217,9 @@ func migrateCompositePrimaryKeys(conn *sql.DB) error {
 			},
 		},
 		{
-			table:   "notes",
-			columns: "id, user_id, title, content, folder_id, is_favorite, is_pinned, order_index, created_at, updated_at, synced_at, deleted_at",
-			create:  `CREATE TABLE notes__composite_pk ` + notesTableColumns,
-			orphanBackupCreate: `CREATE TABLE %s (
-				id          TEXT NOT NULL,
-				user_id     TEXT NOT NULL,
-				title       TEXT NOT NULL DEFAULT '',
-				content     TEXT NOT NULL DEFAULT '',
-				folder_id   TEXT,
-				is_favorite INTEGER NOT NULL DEFAULT 0,
-				is_pinned   INTEGER NOT NULL DEFAULT 0,
-				order_index INTEGER NOT NULL DEFAULT 0,
-				created_at  INTEGER NOT NULL DEFAULT 0,
-				updated_at  INTEGER NOT NULL,
-				synced_at   INTEGER NOT NULL DEFAULT 0,
-				deleted_at  INTEGER,
-				PRIMARY KEY (user_id, id)
-			)`,
+			table:      "notes",
+			columns:    "id, user_id, title, content, folder_id, is_favorite, is_pinned, order_index, created_at, updated_at, synced_at, deleted_at",
+			columnsDDL: notesTableColumns,
 			indexes: []string{
 				createNotesFolderIndex,
 				createNotesDeletedAtIndex,
@@ -1300,12 +1278,12 @@ func rebuildWithCompositePK(conn *sql.DB, s compositePKSpec) (retErr error) {
 	if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + tmp); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(s.create); err != nil {
+	if _, err := tx.Exec(`CREATE TABLE ` + tmp + ` ` + s.columnsDDL); err != nil {
 		return err
 	}
 	// Solo le righe con un proprietario esistente possono entrare nella
 	// nuova tabella, che conserva la FK users(id) e la PK composita.
-	if _, err := tx.Exec(`INSERT INTO ` + tmp + ` (` + s.columns + `) SELECT ` + s.columns + ` FROM ` + s.table + ` AS source WHERE EXISTS (SELECT 1 FROM users WHERE users.id = source.user_id)`); err != nil {
+	if _, err := tx.Exec(`INSERT INTO ` + tmp + ` (` + s.columns + `) SELECT ` + s.columns + ` FROM ` + s.table + ` AS source WHERE ` + ownedByUserPredicate); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DROP TABLE ` + s.table); err != nil {
@@ -1347,13 +1325,17 @@ func nextAvailableTableName(queryer sqlQueryRower, base string) (string, error) 
 	}
 }
 
+// ownedByUserPredicate è l'unica definizione della regola di proprietà usata
+// dal rebuild: conteggio, copia in archivio e reinserimento devono concordare.
+const ownedByUserPredicate = `EXISTS (SELECT 1 FROM users WHERE users.id = source.user_id)`
+
 // archiveOrphanRows copia le righe senza proprietario in una tabella
 // additiva priva di FK. La copia e il rebuild vengono committati insieme:
 // qualunque errore lascia intatta la tabella sorgente e non un archivio
 // parziale. Il nome libero evita collisioni con backup preesistenti.
 func archiveOrphanRows(tx *sql.Tx, s compositePKSpec) (int64, string, error) {
 	var count int64
-	countQuery := `SELECT COUNT(*) FROM ` + s.table + ` AS source WHERE NOT EXISTS (SELECT 1 FROM users WHERE users.id = source.user_id)`
+	countQuery := `SELECT COUNT(*) FROM ` + s.table + ` AS source WHERE NOT (` + ownedByUserPredicate + `)`
 	if err := tx.QueryRow(countQuery).Scan(&count); err != nil {
 		return 0, "", fmt.Errorf("conteggio righe senza proprietario in %s: %w", s.table, err)
 	}
@@ -1365,11 +1347,11 @@ func archiveOrphanRows(tx *sql.Tx, s compositePKSpec) (int64, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	createBackup := fmt.Sprintf(s.orphanBackupCreate, backupTable)
-	if _, err := tx.Exec(createBackup); err != nil {
+	archiveColumns := strings.ReplaceAll(s.columnsDDL, userIDForeignKey, "")
+	if _, err := tx.Exec(`CREATE TABLE ` + backupTable + ` ` + archiveColumns); err != nil {
 		return 0, "", fmt.Errorf("creazione archivio %s: %w", backupTable, err)
 	}
-	copyQuery := `INSERT INTO ` + backupTable + ` (` + s.columns + `) SELECT ` + s.columns + ` FROM ` + s.table + ` AS source WHERE NOT EXISTS (SELECT 1 FROM users WHERE users.id = source.user_id)`
+	copyQuery := `INSERT INTO ` + backupTable + ` (` + s.columns + `) SELECT ` + s.columns + ` FROM ` + s.table + ` AS source WHERE NOT (` + ownedByUserPredicate + `)`
 	result, err := tx.Exec(copyQuery)
 	if err != nil {
 		return 0, "", fmt.Errorf("archiviazione righe senza proprietario da %s: %w", s.table, err)
