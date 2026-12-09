@@ -282,8 +282,8 @@ Server behavior, in one transaction:
    `updated_at` is ≥ the stored value. Client timestamps later than
    *now + 5 minutes* are clamped to server time. Notes require a positive
    `created_at` that does not exceed `updated_at`.
-2. **Cascade** — deleting a folder soft-deletes its active subfolders and
-   notes.
+2. **Cascade** — deleting a folder soft-deletes its active subfolders, notes
+   and attachments.
 3. **Ordering** — the blob is applied only when `base_version` matches the
    current version. A stale push is ignored; the response always carries the
    authoritative state.
