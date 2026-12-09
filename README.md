@@ -511,6 +511,10 @@ while the service is stopped. In Docker both are in the `/data` volume. The
 backup must always contain both the database and the matching `blobs` folder. Copying only `app.db` while the server is running can miss WAL
 content. Test a restore on a copy before relying on it.
 
+Run a single server process per `BLOB_DIR`: upload/download locks are
+process-local, so multiple instances sharing the same blob directory are not
+supported.
+
 In embedded-replica mode (`TURSO_SYNC_URL` set), the local file is a replica of
 a remote libSQL/Turso primary; local maintenance is skipped to avoid
 desynchronizing the replica. Attachments are disabled in this mode because
