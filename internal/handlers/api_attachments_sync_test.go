@@ -116,6 +116,10 @@ func TestAttachmentSyncOptInAndMissingBlobRollback(t *testing.T) {
 		"created_at": 100, "updated_at": 100, "deleted_at": nil,
 	}}
 	missing["attachments"] = []models.AttachmentDTO{attachmentDTO("a-missing", "mancante.pdf", sha, 100)}
+	stampBefore, err := db.NewSyncStateRepo(f.db).GetInt(f.ctx, db.StampLastKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	bad := postAttachmentSync(t, f, missing)
 	if bad.Code != http.StatusUnprocessableEntity || !bytes.Contains(bad.Body.Bytes(), []byte("blob_missing")) {
 		t.Fatalf("blob missing: status=%d body=%s", bad.Code, bad.Body.String())
@@ -123,8 +127,8 @@ func TestAttachmentSyncOptInAndMissingBlobRollback(t *testing.T) {
 	if note, err := db.NewNotesRepo(f.db).Get(f.ctx, f.userID, "note-atomic"); err != nil || note != nil {
 		t.Fatalf("rollback parziale: nota=%+v err=%v", note, err)
 	}
-	if stamp, err := db.NewSyncStateRepo(f.db).GetInt(f.ctx, db.StampLastKey); err != nil || stamp != 0 {
-		t.Fatalf("lo stamp del batch rifiutato non è stato rollbackato: stamp=%d err=%v", stamp, err)
+	if stamp, err := db.NewSyncStateRepo(f.db).GetInt(f.ctx, db.StampLastKey); err != nil || stamp != stampBefore {
+		t.Fatalf("lo stamp del batch rifiutato non è stato rollbackato: prima=%d dopo=%d err=%v", stampBefore, stamp, err)
 	}
 }
 
@@ -263,8 +267,11 @@ func TestValidateAttachmentDTOReasons(t *testing.T) {
 		reason string
 	}{
 		{name: "valido", dto: valid, max: 100, reason: ""},
-		{name: "id", dto: models.AttachmentDTO{ID: "../x"}, reason: "invalid_id"},
-		{name: "folder", dto: func() models.AttachmentDTO { x := valid; v := "../x"; x.FolderID = &v; return x }(), reason: "invalid_folder_id"},
+		// Il contratto vieta i caratteri di controllo negli ID (come le note):
+		// "../x" è invece un ID sintatticamente valido, la cui ownership è
+		// verificata dal trigger DB e non dal validatore puro.
+		{name: "id", dto: models.AttachmentDTO{ID: "bad\x01id"}, reason: "invalid_id"},
+		{name: "folder", dto: func() models.AttachmentDTO { x := valid; v := "bad\x01folder"; x.FolderID = &v; return x }(), reason: "invalid_folder_id"},
 		{name: "created", dto: func() models.AttachmentDTO { x := valid; x.CreatedAt = 0; return x }(), reason: "invalid_created_at"},
 		{name: "kind", dto: func() models.AttachmentDTO { x := valid; x.Kind = "image"; return x }(), reason: "invalid_kind"},
 		{name: "mime", dto: func() models.AttachmentDTO { x := valid; x.Kind = "other"; x.Mime = "image/svg+xml"; return x }(), reason: "invalid_kind"},

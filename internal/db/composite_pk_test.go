@@ -121,12 +121,17 @@ func TestMigrateCompositePrimaryKeysPreservesData(t *testing.T) {
 			t.Fatalf("indice %s mancante dopo la migrazione", idx)
 		}
 	}
+	// I trigger della feature allegati sono additivi: questo test verifica che
+	// i quattro trigger storici di note/cartelle siano stati ricreati.
 	var triggers int
-	if err := conn.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_%_ownership_%'`).Scan(&triggers); err != nil {
+	if err := conn.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (
+		'trg_folders_parent_ownership_ins', 'trg_folders_parent_ownership_upd',
+		'trg_notes_folder_ownership_ins', 'trg_notes_folder_ownership_upd'
+	)`).Scan(&triggers); err != nil {
 		t.Fatalf("trigger: %v", err)
 	}
 	if triggers != 4 {
-		t.Fatalf("trigger di ownership=%d, attesi 4", triggers)
+		t.Fatalf("trigger di ownership storici=%d, attesi 4", triggers)
 	}
 
 	// Idempotenza: un secondo migrate non ricostruisce nulla e non perde righe.
