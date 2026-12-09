@@ -416,68 +416,6 @@ func (s *Store) RemoveUser(userID string) error {
 	return os.RemoveAll(filepath.Dir(filepath.Dir(base)))
 }
 
-// ListUsers restituisce le directory utente presenti sotto la radice.
-func (s *Store) ListUsers() ([]string, error) {
-	entries, err := os.ReadDir(s.root)
-	if err != nil {
-		return nil, err
-	}
-	var users []string
-	for _, entry := range entries {
-		if entry.IsDir() && entry.Name() != uploadsDirName && IsSafeUserID(entry.Name()) {
-			users = append(users, entry.Name())
-		}
-	}
-	return users, nil
-}
-
-// ListUserBlobs restituisce i nomi SHA validi nelle due sottodirectory dell'utente.
-func (s *Store) ListUserBlobs(userID string) ([]string, error) {
-	base, err := s.FinalPath(userID, strings.Repeat("0", 64))
-	if err != nil {
-		return nil, err
-	}
-	userDir := filepath.Dir(filepath.Dir(base))
-	prefixDirs, err := os.ReadDir(userDir)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var shas []string
-	for _, prefix := range prefixDirs {
-		if !prefix.IsDir() || len(prefix.Name()) != 2 {
-			continue
-		}
-		if !IsSHA256Hex(prefix.Name() + strings.Repeat("0", 62)) {
-			continue
-		}
-		prefixAnchor, err := s.FinalPath(userID, prefix.Name()+strings.Repeat("0", 62))
-		if err != nil {
-			return nil, err
-		}
-		files, err := os.ReadDir(filepath.Dir(prefixAnchor))
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return nil, err
-		}
-		for _, file := range files {
-			if file.IsDir() || !IsSHA256Hex(file.Name()) || !strings.HasPrefix(file.Name(), prefix.Name()) {
-				continue
-			}
-			// Anche il percorso del singolo file deriva dall'helper validatore.
-			if _, err := s.FinalPath(userID, file.Name()); err != nil {
-				continue
-			}
-			shas = append(shas, file.Name())
-		}
-	}
-	return shas, nil
-}
-
 // ListParts restituisce timestamp di modifica dei soli parziali con ID valido.
 func (s *Store) ListParts() (map[string]time.Time, error) {
 	partPath, err := s.PartPath(strings.Repeat("0", 32))

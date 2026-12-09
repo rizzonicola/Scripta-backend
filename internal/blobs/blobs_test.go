@@ -204,13 +204,11 @@ func TestStorePublishConcurrentDedupe(t *testing.T) {
 	_ = f.Close()
 }
 
-func TestStoreListUsersBlobsAndParts(t *testing.T) {
+func TestStorePartLifecycle(t *testing.T) {
 	store, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	userID := "utente-1"
-	sha := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 	partID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	if err := store.CreatePart(partID); err != nil {
 		t.Fatal(err)
@@ -225,24 +223,6 @@ func TestStoreListUsersBlobsAndParts(t *testing.T) {
 	}
 	if err := os.WriteFile(path, []byte("contenuto"), 0o640); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := store.Publish(partID, userID, sha); err != nil {
-		t.Fatal(err)
-	}
-	users, err := store.ListUsers()
-	if err != nil || len(users) != 1 || users[0] != userID {
-		t.Fatalf("ListUsers: %v %v", users, err)
-	}
-	shas, err := store.ListUserBlobs(userID)
-	if err != nil || len(shas) != 1 || shas[0] != sha {
-		t.Fatalf("ListUserBlobs: %v %v", shas, err)
-	}
-	if err := store.RemoveUser(userID); err != nil {
-		t.Fatal(err)
-	}
-	users, err = store.ListUsers()
-	if err != nil || len(users) != 0 {
-		t.Fatalf("ListUsers dopo RemoveUser: %v %v", users, err)
 	}
 	if err := store.RemovePart(partID); err != nil {
 		t.Fatal(err)

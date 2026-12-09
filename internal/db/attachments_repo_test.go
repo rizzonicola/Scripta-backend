@@ -95,7 +95,4 @@ func TestAttachmentsLWWTombstoneOwnershipAndCascade(t *testing.T) {
 	if err != nil || len(shas) != 1 || shas[0] != b.SHA256 {
 		t.Fatalf("TombstonedSHAsAt: %v %v", shas, err)
 	}
-	if _, err := repo.PurgeExpiredTombstones(ctx, 601); err != nil {
-		t.Fatal(err)
-	}
 }

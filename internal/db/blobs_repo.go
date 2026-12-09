@@ -79,11 +79,6 @@ func (r *BlobsRepo) ListOrphanBlobs(ctx context.Context, createdBefore int64, li
 	return out, rows.Err()
 }
 
-func (r *BlobsRepo) DeleteBlob(ctx context.Context, userID, sha string) error {
-	_, err := r.db.ExecContext(ctx, `DELETE FROM blobs WHERE user_id = ? AND sha256 = ?`, userID, sha)
-	return err
-}
-
 // DeleteBlobIfUnreferenced ripete il controllo dentro la stessa scrittura che elimina l'indice.
 func (r *BlobsRepo) DeleteBlobIfUnreferenced(ctx context.Context, userID, sha string) (bool, error) {
 	res, err := r.db.ExecContext(ctx, `
