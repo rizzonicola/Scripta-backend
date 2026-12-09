@@ -42,6 +42,23 @@ func TestContractFixturesMatchServerDTOs(t *testing.T) {
 	contractDecodeStrict(t, "sync_response_503.json", &struct {
 		Error string `json:"error"`
 	}{})
+
+	contractDecodeStrict(t, "sync_request_attachments.json", &models.SyncRequest{})
+	contractDecodeStrict(t, "sync_response_attachments_200.json", &models.SyncResponse{})
+	contractDecodeStrict(t, "blob_config_200.json", &models.BlobConfigResponse{})
+	contractDecodeStrict(t, "blob_upload_created_201.json", &struct {
+		Status    string `json:"status"`
+		UploadID  string `json:"upload_id"`
+		Offset    int64  `json:"offset"`
+		ChunkSize int64  `json:"chunk_bytes"`
+		ExpiresAt int64  `json:"expires_at"`
+	}{})
+	contractDecodeStrict(t, "blob_upload_complete_200.json", &struct {
+		Status string `json:"status"`
+		SHA256 string `json:"sha256"`
+		Size   int64  `json:"size"`
+		MIME   string `json:"mime"`
+	}{})
 }
 
 func contractNormalize(v any) any {

@@ -117,6 +117,11 @@ func acceptsGzip(values []string) bool {
 // invariata in quel caso.
 func Gzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// I blob sono byte opachi: la compressione altererebbe il flusso Range.
+		if strings.HasPrefix(r.URL.Path, "/api/v1/blobs/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		// HEAD non ha un body: comprimerlo aggiungerebbe solo header e un
 		// flusso gzip vuoto che il server scarterebbe comunque.
 		if r.Method == http.MethodHead ||

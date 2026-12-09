@@ -14,3 +14,19 @@ da un test del server (richiede una contesa reale su SQLite): la sua forma e l'h
 Il valore di `server_time` (`1700000000999`) è un segnaposto: i test lo ignorano.
 `sync_request.json` contiene una nota cancellata (`n-2`) che la prima sync (cursore 0)
 non restituisce: dopo un full resync o con cursore 0 i tombstone non vengono inviati.
+
+## Allegati (attachments-v1)
+
+Le fixture aggiuntive per l'estensione allegati sono condivise anche con il
+client: copiare questi file in `test/fixtures/contract/`.
+
+- `sync_request_attachments.json`: opt-in `attachments` e DTO allegato.
+- `sync_response_attachments_200.json`: risposta con capability abilitata e
+  array `attachments` presente (anche vuoto).
+- `blob_config_200.json`: limiti e MIME accettati dalla rotta config.
+- `blob_upload_created_201.json`: forma della risposta a una nuova sessione.
+- `blob_upload_complete_200.json`: esito della finalizzazione dopo verifica SHA-256
+  e firma MIME.
+
+Il server decodifica queste fixture con `DisallowUnknownFields` nei DTO Go, in
+modo che i campi condivisi non divergano silenziosamente.

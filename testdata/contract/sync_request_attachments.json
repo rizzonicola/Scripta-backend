@@ -1,0 +1,21 @@
+{
+  "last_synced_at": 0,
+  "folders": [],
+  "notes": [],
+  "attachments": [
+    {
+      "id": "a-1",
+      "name": "Contratto.pdf",
+      "folder_id": null,
+      "kind": "pdf",
+      "mime": "application/pdf",
+      "size_bytes": 12,
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "is_favorite": false,
+      "is_pinned": false,
+      "created_at": 1756800000000,
+      "updated_at": 1756900000000,
+      "deleted_at": null
+    }
+  ]
+}

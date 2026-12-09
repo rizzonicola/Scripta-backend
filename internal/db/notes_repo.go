@@ -20,10 +20,9 @@ type execer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// NotesRepo gestisce la persistenza delle note. A differenza della
-// generazione precedente, il contenuto Markdown è la colonna "content": non
-// esiste più alcun filesystem da tenere sincronizzato, quindi non servono né
-// lock per-path né una fase separata di scrittura file.
+// NotesRepo gestisce la persistenza delle note. Il contenuto Markdown è la
+// colonna "content": le note non richiedono un file o un percorso su disco.
+// Gli allegati hanno un repository e uno store blob separati.
 type NotesRepo struct {
 	db execer
 }

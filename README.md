@@ -2,8 +2,9 @@
 
 Self-hosted Go backend for **Scripta**, a local-first Markdown notes app.
 It provides delta sync, JWT authentication with rotating refresh tokens,
-per-user storage quotas, and a built-in web admin dashboard. All data lives in
-a single SQLite/libSQL database — no Markdown files or paths on disk.
+per-user storage quotas, resumable PDF/image attachments, and a built-in web
+admin dashboard. Application metadata lives in SQLite/libSQL; attachment bytes
+are stored separately under `BLOB_DIR` with user-scoped SHA-256 paths.
 
 - **Local-first sync**: ID-based delta protocol with last-write-wins conflict
   resolution and a server-stamped pull cursor.
@@ -13,7 +14,9 @@ a single SQLite/libSQL database — no Markdown files or paths on disk.
   persistent revocation, per-device logout and logout-all.
 - **Admin dashboard**: create/block/delete users, reset passwords, set storage
   quotas, toggle the sync rate limit.
-- **Operations**: health endpoints, graceful shutdown, automatic tombstone
+- **Allegati**: PDF e immagini con metadati nel delta sync e byte su file system,
+  upload riprendibile a blocchi, download HTTP Range e quota per utente.
+- **Operations:** health endpoints, graceful shutdown, automatic tombstone
   purge, WAL checkpointing and space reclaim.
 
 ## Requirements
@@ -52,6 +55,8 @@ notes-server/
 │   ├── auth/                        # JWT, refresh tokens, bcrypt, admin sessions
 │   ├── db/                          # SQLite open/migrations and repositories
 │   │   ├── notes_repo.go            # notes (LWW, tombstones)
+│   │   ├── attachments_repo.go      # allegati (LWW, tombstones)
+│   │   ├── blobs_repo.go            # blob e sessioni di upload
 │   │   ├── folders_repo.go          # folders
 │   │   ├── ordering_repo.go         # opaque per-account ordering blob
 │   │   ├── storage_repo.go          # per-account storage usage
@@ -59,7 +64,8 @@ notes-server/
 │   │   ├── revocations_repo.go      # persistent JWT revocations
 │   │   ├── sync_state_repo.go       # monotonic server stamp / cursor
 │   │   └── maintenance.go           # tombstone purge, vacuum, WAL checkpoint
-│   ├── handlers/                    # auth, sync, settings, notes, admin
+│   ├── blobs/                       # validazione, MIME sniffing e store su disco
+│   ├── handlers/                    # auth, sync, blob, settings, notes, admin
 │   ├── httpx/                       # JSON helpers and stable error codes
 │   ├── middleware/                  # JWT, rate limit, CSRF, gzip, headers, request ID, timing, IP
 │   └── models/                      # API DTOs and protocol capabilities
@@ -70,9 +76,10 @@ notes-server/
 └── web/templates/                   # admin login and user-management UI
 ```
 
-The database (users, folders, notes, settings, ordering, tokens) is the only
-persistent state. With Docker it lives in the `notes-data` volume at
-`/data/app.db`.
+The database (users, folders, notes, attachment metadata, blob index, settings,
+ordering and tokens) lives in SQLite/libSQL. Completed attachment bytes and
+resumable upload parts live under `BLOB_DIR`. With Docker both are stored in the
+`notes-data` volume (`/data/app.db` and `/data/blobs`).
 
 ## Quick start (local)
 
@@ -115,7 +122,7 @@ DB-independent liveness probe.
 
 | Variable | Default | Description |
 |---|---|---|
-| `DB_PATH` | `data/app.db` | SQLite database file. Contains all application data. |
+| `DB_PATH` | `data/app.db` | SQLite database file for users, sync metadata, blob index and upload sessions. File bytes live separately under `BLOB_DIR`. |
 | `JWT_SECRET` | **required** (≥ 32 chars) | HMAC key for access tokens. Missing, short or placeholder values block startup. |
 | `JWT_TTL` | `1h` | Access-token lifetime (Go duration). Maximum `720h` (30 days), matching the revocation retention. |
 | `REFRESH_TOKEN_TTL` | `2160h` (90 days) | Sliding refresh-token lifetime; each rotation renews it. |
@@ -128,6 +135,10 @@ DB-independent liveness probe.
 | `TURSO_SYNC_URL` | *(empty)* | libSQL/Turso primary for embedded-replica mode (`libsql://`, `https://`, `wss://`; `http://`/`ws://` only for loopback). Empty = pure local database. |
 | `TURSO_AUTH_TOKEN` | *(empty)* | Auth token for `TURSO_SYNC_URL`. |
 | `TURSO_SYNC_INTERVAL` | `0` | Automatic replica sync interval (Go duration). `0` = sync only on open. |
+| `ATTACHMENTS_ENABLED` | `true` | `false`, `0`, `no` or `off` disables attachment routes and sync capability. |
+| `BLOB_DIR` | `<directory of DB_PATH>/blobs` (Docker: `/data/blobs`) | Root directory for completed blobs and resumable upload parts. A missing/unwritable directory disables attachments without stopping the server. |
+| `ATTACHMENT_MAX_BYTES` | `104857600` (100 MiB) | Maximum size of one attachment; accepted range is 1 byte to 2 GiB. |
+| `ATTACHMENT_CHUNK_BYTES` | `4194304` (4 MiB) | Recommended upload chunk size, clamped to 256 KiB–16 MiB. |
 | `PORT` | `8080` | HTTP listen port. |
 
 ## API
@@ -254,6 +265,9 @@ Request:
   first sync).
 - `folders` / `notes`: only dirty entities. A non-null `deleted_at` is a
   tombstone.
+- `attachments`: optional opt-in array. Omit the key to preserve legacy behavior;
+  send `[]` to opt in and receive an `attachments` array in the response. Active
+  rows are pushed only after their blob upload has completed.
 - `ordering` is optional. It carries the complete, server-opaque positioning
   blob (folder order, per-view sorting, manual note order) plus the version it
   was built from. Maximum 1 MiB.
@@ -309,6 +323,7 @@ Response `200`:
 - `storage.quota_bytes = 0` means unlimited.
 - `caps.proto` is the contract version (`2`). The same value is sent in the
   `X-Scripta-Proto` header on `/healthz` and on sync `200` responses.
+  `caps.attachments` is present and `true` only when blob storage is active.
 - Deletions travel as tombstones for 30 days from server acceptance.
 
 Optional request header: `X-Scripta-Client: scripta/<version>`. It is used only
@@ -324,7 +339,7 @@ Errors:
 | `405` | Method other than `POST` | `{"error":"..."}` |
 | `409` | Push would exceed the storage quota | `{"error":"...","code":"quota_exceeded"}` |
 | `413` | Body over `SYNC_MAX_BODY_BYTES`, or more than 100,000 entities | `{"error":"..."}` |
-| `422` | At least one entity rejected; entire batch rolled back | `{"error":"...","rejected":[{"kind":"folder\|note","id":"...","reason":"invalid_id\|invalid_parent_id\|invalid_folder_id\|invalid_created_at"}]}` |
+| `422` | At least one entity rejected; entire batch rolled back | `{"error":"...","rejected":[{"kind":"folder\|note\|attachment","id":"...","reason":"invalid_id\|invalid_parent_id\|invalid_folder_id\|invalid_created_at\|invalid_kind\|invalid_mime\|invalid_size\|invalid_sha256\|blob_missing"}]}` |
 | `429` | Per-user sync rate limit exceeded | `{"error":"...","code":"rate_limited"}` with `Retry-After` |
 | `500` | Internal error | `{"error":"..."}` |
 | `503` | Database busy; retry | `{"error":"..."}` with `Retry-After: 1` |
@@ -334,6 +349,33 @@ produces the same final state.
 
 Rate limit: 2 req/s, burst 60 per authenticated user. It is enabled by default,
 can be toggled globally, and can be exempted per user from the admin dashboard.
+
+### Allegati
+
+Gli allegati sono un'estensione opt-in e additiva del protocollo di sync. Un
+client invia la chiave `attachments` (anche come array vuoto `[]`) per ricevere
+la corrispondente pull; senza la chiave il server non restituisce il campo. I
+metadati (nome, cartella, tipo, SHA-256, dimensione, preferito/fissato e date)
+seguono LWW e tombstone come le note. I byte non transitano mai nel JSON di
+sync.
+
+Le rotte autenticate sono:
+
+| Rotta | Metodi | Funzione |
+|---|---|---|
+| `/api/v1/blobs/config` | `GET` | capability e limiti effettivi |
+| `/api/v1/blobs/upload` | `POST`, `HEAD`, `PATCH`, `DELETE` | crea/riprende, interroga, accoda blocchi o annulla una sessione |
+| `/api/v1/blobs/download?sha256=<hex64>` | `GET`, `HEAD` | scarica il blob con supporto `Range`/`If-Range` |
+
+Il server verifica SHA-256 e firma MIME sui byte finali, applica limiti di
+file/blocco/sessioni, quota e rate limit per utente. Il namespace è per utente:
+non esiste deduplicazione fra account. I download sono `attachment`, con CSP
+sandbox e senza gzip. Se la funzione non è attiva tutte le rotte blob rispondono
+`404 attachments_disabled`; in modalità replica Turso la funzione viene
+spenta automaticamente.
+
+Il contratto completo, incluse DTO, codici d'errore, sequenza di upload,
+validazioni e regole di tolleranza, è in [`docs/ATTACHMENTS.md`](docs/ATTACHMENTS.md).
 
 ### `POST /api/v1/ordering/reset`
 
@@ -450,8 +492,9 @@ headers.
 
 ## Data, backups and maintenance
 
-Everything is stored in one SQLite database in WAL mode. There are no `.md`
-files or textual paths on disk. The server:
+Application metadata is stored in one SQLite/libSQL database in WAL mode. Notes
+remain database rows; completed attachment bytes and resumable upload parts are
+stored separately under `BLOB_DIR`, using per-user SHA-256 paths. The server:
 
 - purges tombstones 30 days after server acceptance (plus a 5-minute safety
   margin),
@@ -462,13 +505,16 @@ files or textual paths on disk. The server:
   seconds.
 
 For a consistent backup, stop the service first and copy the whole data
-directory (including any `-wal` and `-shm` files), or use SQLite's online
-backup API. Copying only `app.db` while the server is running can miss WAL
+directory (including any `-wal` and `-shm` files) **together with the `blobs`
+folder**, or use SQLite's online backup API for the database and copy `blobs`
+while the service is stopped. In Docker both are in the `/data` volume. The
+backup must always contain both the database and the matching `blobs` folder. Copying only `app.db` while the server is running can miss WAL
 content. Test a restore on a copy before relying on it.
 
 In embedded-replica mode (`TURSO_SYNC_URL` set), the local file is a replica of
 a remote libSQL/Turso primary; local maintenance is skipped to avoid
-desynchronizing the replica.
+desynchronizing the replica. Attachments are disabled in this mode because
+files on the local disk are not replicated.
 
 ## Development
 
@@ -490,6 +536,11 @@ bash scripts/record_golden_contract.sh
 
 CI runs on Ubuntu with Go 1.26.10: module verification, tidy check, gofmt, vet,
 race tests, and `govulncheck` through `scripts/check-govulncheck.py`.
+
+When using a reverse proxy, allow request bodies of at least 16 MiB for blob
+PATCH requests and configure request/read timeouts accordingly. The default
+chunk recommendation is 4 MiB: each request stays well below the 100 MB body
+limit and the 100-second idle-response window documented for Cloudflare Free.
 
 ## Security notes
 

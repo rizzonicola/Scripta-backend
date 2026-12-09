@@ -428,8 +428,10 @@ func newLocalConnector(dsn string) (driver.Connector, error) {
 	return &dsnConnector{drv: drv, dsn: dsn}, nil
 }
 
-// migrationStatements sono le singole DDL dello schema attuale, ID-based e
-// senza alcuna dipendenza da percorsi testuali o dal filesystem:
+// migrationStatements sono le singole DDL dello schema attuale, ID-based:
+// i metadati degli allegati e l'indice dei blob stanno in SQLite, mentre i
+// byte effettivi restano nello store filesystem separato. Nessuna tabella
+// contiene percorsi o nomi file usati per risolvere la posizione dei contenuti:
 //
 //   - folders: id (UUID) / parent_id (UUID nullable, NON un path) / name /
 //     updated_at / deleted_at. Spostare una cartella è un singolo
@@ -591,6 +593,48 @@ var migrationStatements = []string{
 		key   TEXT PRIMARY KEY,
 		value INTEGER NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS attachments (
+		id          TEXT NOT NULL,
+		user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		name        TEXT NOT NULL DEFAULT '',
+		folder_id   TEXT,
+		kind        TEXT NOT NULL,
+		mime        TEXT NOT NULL,
+		size_bytes  INTEGER NOT NULL,
+		sha256      TEXT NOT NULL,
+		is_favorite INTEGER NOT NULL DEFAULT 0,
+		is_pinned   INTEGER NOT NULL DEFAULT 0,
+		created_at  INTEGER NOT NULL,
+		updated_at  INTEGER NOT NULL,
+		synced_at   INTEGER NOT NULL DEFAULT 0,
+		deleted_at  INTEGER,
+		PRIMARY KEY (user_id, id)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_attachments_folder ON attachments(user_id, folder_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_attachments_synced ON attachments(user_id, synced_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_attachments_sha ON attachments(user_id, sha256)`,
+	`CREATE INDEX IF NOT EXISTS idx_attachments_deleted_at ON attachments(deleted_at) WHERE deleted_at IS NOT NULL`,
+	`CREATE TABLE IF NOT EXISTS blobs (
+		user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		sha256     TEXT NOT NULL,
+		size_bytes INTEGER NOT NULL,
+		mime       TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		PRIMARY KEY (user_id, sha256)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_blobs_created ON blobs(created_at)`,
+	`CREATE TABLE IF NOT EXISTS blob_uploads (
+		id         TEXT PRIMARY KEY,
+		user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		sha256     TEXT NOT NULL,
+		size_bytes INTEGER NOT NULL,
+		mime_hint  TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		expires_at INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_blob_uploads_user ON blob_uploads(user_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_blob_uploads_exp ON blob_uploads(expires_at)`,
 }
 
 func migrate(conn *sql.DB) error {
@@ -686,6 +730,9 @@ func migrate(conn *sql.DB) error {
 	// orderDeferredFolders in api_sync.go).
 	if err := addFolderCycleTriggers(conn); err != nil {
 		return fmt.Errorf("migrazione trigger anti-ciclo: %w", err)
+	}
+	if err := addAttachmentTriggers(conn); err != nil {
+		return fmt.Errorf("migrazione trigger ownership allegati: %w", err)
 	}
 	// Ripara eventuali cicli storici: senza questo, le cartelle coinvolte
 	// resterebbero invisibili nell'albero del client (nessuna radice le
@@ -807,6 +854,35 @@ func addOwnershipTriggers(conn *sql.DB) error {
 		if _, err := conn.Exec(`DROP TRIGGER IF EXISTS ` + name); err != nil {
 			return fmt.Errorf("drop trigger %s: %w", name, err)
 		}
+	}
+	for _, stmt := range statements {
+		if _, err := conn.Exec(stmt); err != nil {
+			return fmt.Errorf("statement %q: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+// addAttachmentTriggers vincola folder_id degli allegati a una cartella
+// appartenente allo stesso utente, usando lo stesso marker letto dalla sync.
+func addAttachmentTriggers(conn *sql.DB) error {
+	statements := []string{
+		`CREATE TRIGGER IF NOT EXISTS trg_attachments_folder_ownership_ins
+		 BEFORE INSERT ON attachments
+		 WHEN NEW.folder_id IS NOT NULL
+		 BEGIN
+		   SELECT CASE WHEN NOT EXISTS (
+		     SELECT 1 FROM folders WHERE id = NEW.folder_id AND user_id = NEW.user_id
+		   ) THEN RAISE(ABORT, '` + OwnershipViolationMarker + `: folder_id non valido o non appartenente allo stesso utente') END;
+		 END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_attachments_folder_ownership_upd
+		 BEFORE UPDATE OF folder_id ON attachments
+		 WHEN NEW.folder_id IS NOT NULL
+		 BEGIN
+		   SELECT CASE WHEN NOT EXISTS (
+		     SELECT 1 FROM folders WHERE id = NEW.folder_id AND user_id = NEW.user_id
+		   ) THEN RAISE(ABORT, '` + OwnershipViolationMarker + `: folder_id non valido o non appartenente allo stesso utente') END;
+		 END`,
 	}
 	for _, stmt := range statements {
 		if _, err := conn.Exec(stmt); err != nil {

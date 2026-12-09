@@ -54,13 +54,13 @@ RUN apt-get update -qq && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=builder /out/notes-server /app/notes-server
 
-# Directory dati persistente: contiene solo il file .db (cartelle e note
-# vivono interamente nel database, non più come file separati su disco).
-RUN mkdir -p /data && chown -R app:app /data /app
+# Directory dati persistente: database SQLite e contenuti binari degli allegati.
+RUN mkdir -p /data /data/blobs && chown -R app:app /data /app
 
 USER app
 
 ENV DB_PATH=/data/app.db
+ENV BLOB_DIR=/data/blobs
 ENV PORT=8080
 # JWT_SECRET, ADMIN_USER e ADMIN_PASS NON hanno default: vanno passati a
 # runtime (docker run -e / compose / secret), altrimenti il server si rifiuta

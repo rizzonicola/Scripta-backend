@@ -1,0 +1,10 @@
+{
+  "server_time": 1756900001234,
+  "full_resync": false,
+  "folders": [],
+  "notes": [],
+  "attachments": [],
+  "caps": { "proto": 2, "attachments": true },
+  "ordering": { "version": 4, "data": { "folder_order": [] } },
+  "storage": { "usage_bytes": 268, "quota_bytes": 0 }
+}

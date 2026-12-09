@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"notes-server/internal/blobs"
 	"notes-server/internal/db"
 	"notes-server/internal/httpx"
 	"notes-server/internal/middleware"
@@ -76,8 +77,8 @@ const (
 
 // SyncHandler gestisce POST /api/v1/sync: l'unico endpoint necessario per
 // tenere sincronizzati local-first client e server, con risoluzione dei
-// conflitti Last-Write-Wins interamente ID-based (nessun percorso testuale,
-// nessun filesystem).
+// conflitti Last-Write-Wins interamente ID-based. I metadati degli allegati
+// viaggiano qui; i relativi byte restano fuori banda nello store blob.
 type SyncHandler struct {
 	SQLDB   *sql.DB
 	Folders *db.FoldersRepo // bound a SQLDB, usato per la query di pull dopo il commit
@@ -112,6 +113,12 @@ type SyncHandler struct {
 
 	// clock è un gancio per i test (orologio finto). Nil = time.Now.
 	clock func() time.Time
+
+	// Allegati sono opt-in e restano disattivati nelle istanze costruite a mano.
+	AttachmentsEnabled bool
+	AttachmentMaxBytes int64
+	BlobStore          *blobs.Store
+	Caps               models.Caps
 }
 
 // userLockSet è una mutex keyed con refcount: la mappa contiene solo gli
@@ -207,6 +214,15 @@ func (h *SyncHandler) admitSync(ctx context.Context, userID string) (*syncAdmiss
 		a.Release()
 		return nil, false
 	}
+}
+
+// caps conserva il comportamento storico dei test e dei chiamanti che
+// costruiscono SyncHandler senza impostare esplicitamente le capability.
+func (h *SyncHandler) caps() models.Caps {
+	if h.Caps.Proto != 0 {
+		return h.Caps
+	}
+	return models.ServerCaps
 }
 
 func NewSyncHandler(sqlDB *sql.DB) *SyncHandler {
@@ -417,7 +433,7 @@ func (h *SyncHandler) Sync(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if len(req.Folders)+len(req.Notes) > maxBatchSize {
+	if len(req.Folders)+len(req.Notes)+len(req.Attachments) > maxBatchSize {
 		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "troppi elementi nel batch")
 		return
 	}
@@ -515,6 +531,7 @@ func decodeSyncRequest(w http.ResponseWriter, r *http.Request, maxBytes int64) (
 		LastSyncedAt int64           `json:"last_synced_at"`
 		Folders      json.RawMessage `json:"folders"`
 		Notes        json.RawMessage `json:"notes"`
+		Attachments  json.RawMessage `json:"attachments"`
 		Ordering     json.RawMessage `json:"ordering"`
 	}
 	dec := json.NewDecoder(r.Body)
@@ -543,7 +560,12 @@ func decodeSyncRequest(w http.ResponseWriter, r *http.Request, maxBytes int64) (
 		httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
 		return nil, false
 	}
-	if nFolders+nNotes > maxBatchSize {
+	nAttachments, err := countJSONArray(env.Attachments)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
+		return nil, false
+	}
+	if nFolders+nNotes+nAttachments > maxBatchSize {
 		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "troppi elementi nel batch")
 		return nil, false
 	}
@@ -557,6 +579,13 @@ func decodeSyncRequest(w http.ResponseWriter, r *http.Request, maxBytes int64) (
 	}
 	if len(env.Notes) > 0 {
 		if err := json.Unmarshal(env.Notes, &req.Notes); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
+			return nil, false
+		}
+	}
+	if len(env.Attachments) > 0 && !bytes.Equal(bytes.TrimSpace(env.Attachments), []byte("null")) {
+		req.AttachmentsOptIn = true
+		if err := json.Unmarshal(env.Attachments, &req.Attachments); err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
 			return nil, false
 		}
@@ -704,6 +733,15 @@ func (h *SyncHandler) process(ctx context.Context, userID string, req *models.Sy
 // chiamanti diretti): serializza le richieste dello stesso utente senza
 // bloccare gli altri tenant.
 func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *models.SyncRequest) syncResult {
+	// Condivide il lock del filesystem con upload, cancellazione e manutenzione:
+	// evita che il rilascio post-commit rimuova uno SHA pubblicato in parallelo.
+	if h.AttachmentsEnabled && h.BlobStore != nil {
+		release, ok := h.BlobStore.LockUser(ctx, userID)
+		if !ok {
+			return syncResult{aborted: true}
+		}
+		defer release()
+	}
 	// Lo stamp è assegnato dentro la transazione (prima scrittura), quindi
 	// l'ordine di commit tra utenti/processi è garantito dal lock di
 	// scrittura SQLite; non serve più un mutex globale.
@@ -739,6 +777,8 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 
 	foldersTx := db.NewFoldersRepo(tx)
 	notesTx := db.NewNotesRepo(tx)
+	attachmentsTx := db.NewAttachmentsRepo(tx)
+	blobsTx := db.NewBlobsRepo(tx)
 	storageTx := db.NewStorageRepo(tx)
 
 	var quotaBytes int64
@@ -841,12 +881,89 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 		}
 	}
 
+	if h.AttachmentsEnabled && req.AttachmentsOptIn {
+		for _, dto := range req.Attachments {
+			if ctx.Err() != nil {
+				return syncResult{aborted: true}
+			}
+			if reason := validateAttachmentDTO(dto, h.AttachmentMaxBytes); reason != "" {
+				rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: truncateForLog(dto.ID), Reason: reason})
+				continue
+			}
+			name := normalizeAttachmentName(dto.Name)
+			createdAt, updatedAt := normalizeNoteTimestamps(dto.CreatedAt, dto.UpdatedAt, now)
+			var deletedAt *int64
+			if dto.DeletedAt != nil {
+				d, _ := clampClientTime(*dto.DeletedAt, now)
+				deletedAt = &d
+				name = ""
+			} else {
+				blob, err := blobsTx.GetBlob(ctx, userID, dto.SHA256)
+				if err != nil {
+					log.Printf("sync: errore lettura blob allegato %s: %v", truncateForLog(dto.ID), err)
+					return failure(http.StatusInternalServerError, "errore verifica allegato")
+				}
+				if blob == nil {
+					rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: truncateForLog(dto.ID), Reason: "blob_missing"})
+					continue
+				}
+				if blob.SizeBytes != dto.SizeBytes {
+					rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: truncateForLog(dto.ID), Reason: "invalid_size"})
+					continue
+				}
+				if blob.Mime != dto.Mime {
+					rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: truncateForLog(dto.ID), Reason: "invalid_mime"})
+					continue
+				}
+			}
+			a := &models.Attachment{
+				ID: dto.ID, UserID: userID, Name: name, FolderID: dto.FolderID,
+				Kind: dto.Kind, Mime: dto.Mime, SizeBytes: dto.SizeBytes, SHA256: dto.SHA256,
+				IsFavorite: dto.IsFavorite, IsPinned: dto.IsPinned,
+				CreatedAt: createdAt, UpdatedAt: updatedAt, SyncedAt: now, DeletedAt: deletedAt,
+			}
+			won, err := attachmentsTx.UpsertLWW(ctx, a)
+			if err != nil {
+				if db.IsOwnershipViolation(err) {
+					rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: truncateForLog(dto.ID), Reason: "invalid_folder_id"})
+					continue
+				}
+				log.Printf("sync: errore upsert allegato %s: %v", truncateForLog(dto.ID), err)
+				return failure(http.StatusInternalServerError, "errore elaborazione allegato")
+			}
+			if !won {
+				if err := attachmentsTx.TouchSynced(ctx, userID, dto.ID, now); err != nil {
+					log.Printf("sync: errore touch allegato %s: %v", truncateForLog(dto.ID), err)
+					return failure(http.StatusInternalServerError, "errore elaborazione allegato")
+				}
+			}
+		}
+	}
+
 	// Almeno un record rifiutato: errore ESPLICITO 422, nessuna modifica
 	// applicata (il defer fa il rollback dell'intero batch) e nessun
 	// server_time nella risposta: il client non ha modo di avanzare il
 	// cursore e riproverà dopo aver corretto i record indicati.
 	if len(rejected) > 0 {
 		return syncResult{rejected: rejected}
+	}
+
+	var released []string
+	if h.AttachmentsEnabled {
+		if _, err := attachmentsTx.CascadeFromDeletedFolders(ctx, userID, now); err != nil {
+			log.Printf("sync: errore cascata allegati: %v", err)
+			return failure(http.StatusInternalServerError, "errore cancellazione allegati della cartella")
+		}
+		shas, err := attachmentsTx.TombstonedSHAsAt(ctx, userID, now)
+		if err != nil {
+			log.Printf("sync: errore lettura hash allegati cancellati: %v", err)
+			return failure(http.StatusInternalServerError, "errore rilascio allegati")
+		}
+		released, err = blobsTx.ReleaseUnreferenced(ctx, userID, shas)
+		if err != nil {
+			log.Printf("sync: errore rilascio blob non referenziati: %v", err)
+			return failure(http.StatusInternalServerError, "errore rilascio allegati")
+		}
 	}
 
 	// Posizionamento: il blob è opaco per il server. Il push viene applicato
@@ -894,6 +1011,17 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 		return failure(http.StatusInternalServerError, "errore salvataggio sync")
 	}
 	committed = true
+	if h.BlobStore != nil {
+		for _, sha := range released {
+			if err := h.BlobStore.Remove(userID, sha); err != nil {
+				short := sha
+				if len(short) > 8 {
+					short = short[:8]
+				}
+				log.Printf("sync: rimozione file blob %s fallita (%T)", short, err)
+			}
+		}
+	}
 
 	// Cursore del client: non plausibile (negativo / nel futuro) oppure più
 	// vecchio della retention dei tombstone => il client potrebbe non aver
@@ -921,15 +1049,34 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 		log.Printf("sync: errore lettura note: %v", err)
 		return failure(http.StatusInternalServerError, "errore lettura note aggiornate")
 	}
+	var attachmentDTOs []models.AttachmentDTO
+	if h.AttachmentsEnabled && req.AttachmentsOptIn {
+		attachments, err := db.NewAttachmentsRepo(h.SQLDB).ListSyncedBetween(ctx, userID, since, now, includeTombstones)
+		if err != nil {
+			log.Printf("sync: errore lettura allegati: %v", err)
+			return failure(http.StatusInternalServerError, "errore lettura allegati aggiornati")
+		}
+		attachmentDTOs = make([]models.AttachmentDTO, 0, len(attachments))
+		for _, a := range attachments {
+			attachmentDTOs = append(attachmentDTOs, models.AttachmentDTO{
+				ID: a.ID, Name: a.Name, FolderID: a.FolderID, Kind: a.Kind, Mime: a.Mime,
+				SizeBytes: a.SizeBytes, SHA256: a.SHA256, IsFavorite: a.IsFavorite, IsPinned: a.IsPinned,
+				CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt, DeletedAt: a.DeletedAt,
+			})
+		}
+	}
 
 	resp := &models.SyncResponse{
 		ServerTime: now,
 		FullResync: fullResync,
 		Folders:    make([]models.FolderDTO, 0, len(folders)),
 		Notes:      make([]models.NoteDTO, 0, len(notes)),
-		Caps:       models.ServerCaps,
+		Caps:       h.caps(),
 		Ordering:   &models.OrderingState{Version: orderingVersion, Data: orderingData},
 		Storage:    models.StorageInfo{UsageBytes: usageAfter, QuotaBytes: quotaBytes},
+	}
+	if h.AttachmentsEnabled && req.AttachmentsOptIn {
+		resp.Attachments = &attachmentDTOs
 	}
 	for _, f := range folders {
 		resp.Folders = append(resp.Folders, models.FolderDTO{
@@ -955,6 +1102,51 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 		})
 	}
 	return syncResult{resp: resp}
+}
+
+// validateAttachmentDTO applica in ordine le regole del contratto senza accedere a DB o filesystem.
+func validateAttachmentDTO(dto models.AttachmentDTO, maxBytes int64) string {
+	if !validID(dto.ID) {
+		return "invalid_id"
+	}
+	if dto.FolderID != nil && !validID(*dto.FolderID) {
+		return "invalid_folder_id"
+	}
+	if dto.CreatedAt <= 0 {
+		return "invalid_created_at"
+	}
+	if (dto.Kind != "pdf" && dto.Kind != "image") || blobs.KindForMIME(dto.Mime) != dto.Kind {
+		return "invalid_kind"
+	}
+	if !blobs.IsAllowedMIME(dto.Mime) {
+		return "invalid_mime"
+	}
+	if dto.SizeBytes < 1 || maxBytes > 0 && dto.SizeBytes > maxBytes {
+		return "invalid_size"
+	}
+	if !blobs.IsSHA256Hex(dto.SHA256) {
+		return "invalid_sha256"
+	}
+	return ""
+}
+
+// normalizeAttachmentName elimina controlli e applica il limite di 255 rune.
+func normalizeAttachmentName(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, name)
+	runes := []rune(name)
+	if len(runes) > maxNameLen {
+		name = string(runes[:maxNameLen])
+	}
+	if name == "" {
+		return "Senza nome"
+	}
+	return name
 }
 
 // folderOutcome è l'esito dell'applicazione di una singola cartella del batch.

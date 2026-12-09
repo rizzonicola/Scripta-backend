@@ -12,10 +12,9 @@ import (
 const storageRowOverheadBytes int64 = 256
 
 // StorageRepo calcola lo spazio di sincronizzazione occupato da un account.
-// Conta tutte le righe, anche i tombstone. Il testo delle note cancellate
-// viene azzerato quando vengono scritte (vedi NotesRepo.ForceSet e api_sync),
-// quindi eliminare una nota libera subito il contenuto; restano l'overhead
-// della riga e l'eventuale nome di una cartella cancellata fino alla purge.
+// Conta note, cartelle, blob completati e metadati degli allegati, tombstone inclusi.
+// I contenuti delle note e i nomi degli allegati cancellati vengono azzerati; i blob
+// vengono conteggiati per i byte effettivi più l'overhead fisso della riga.
 type StorageRepo struct {
 	db execer
 }
@@ -39,16 +38,22 @@ func storageUsageSQL(userIDExpr string) string {
 			%d + LENGTH(CAST(COALESCE(name, '') AS BLOB))
 		) FROM folders WHERE folders.user_id = %s), 0) +
 		COALESCE((SELECT LENGTH(CAST(ordering_json AS BLOB))
-			FROM user_ordering WHERE user_ordering.user_id = %s), 0)`,
+			FROM user_ordering WHERE user_ordering.user_id = %s), 0) +
+		COALESCE((SELECT SUM(%d + size_bytes) FROM blobs WHERE blobs.user_id = %s), 0) +
+		COALESCE((SELECT SUM(
+			%d + LENGTH(CAST(COALESCE(name, '') AS BLOB))
+		) FROM attachments WHERE attachments.user_id = %s), 0)`,
 		storageRowOverheadBytes, userIDExpr,
 		storageRowOverheadBytes, userIDExpr,
-		userIDExpr)
+		userIDExpr,
+		storageRowOverheadBytes, userIDExpr,
+		storageRowOverheadBytes, userIDExpr)
 }
 
-// Usage restituisce i byte occupati da titoli/contenuti delle note, nomi delle
-// cartelle e blob di posizionamento, più un overhead fisso per riga.
+// Usage restituisce i byte di note, cartelle, ordering, blob completati e nomi
+// degli allegati, più un overhead fisso per ogni riga conteggiata.
 func (r *StorageRepo) Usage(ctx context.Context, userID string) (int64, error) {
 	var usage int64
-	err := r.db.QueryRowContext(ctx, `SELECT `+storageUsageSQL("?"), userID, userID, userID).Scan(&usage)
+	err := r.db.QueryRowContext(ctx, `SELECT `+storageUsageSQL("?"), userID, userID, userID, userID, userID).Scan(&usage)
 	return usage, err
 }

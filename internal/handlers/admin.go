@@ -28,6 +28,7 @@ type AdminHandler struct {
 	RefreshTokens *db.RefreshTokensRepo     // per revocare le famiglie refresh sugli stessi eventi
 	Sessions      *auth.AdminSessionManager // firma/valida il cookie di sessione della dashboard
 	Settings      *db.ServerSettingsRepo    // toggle globale del rate limit
+	OnUserDeleted func(userID string)       // pulizia best-effort dei file esterni dopo la DELETE
 
 	adminUser string
 	adminPass string
@@ -744,6 +745,9 @@ func (h *AdminHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		log.Printf("admin: errore eliminazione utente %s: %v", userID, err)
 		redirectAdminFlash(w, r, "delete_failed")
 		return
+	}
+	if h.OnUserDeleted != nil {
+		h.OnUserDeleted(userID)
 	}
 
 	redirectAdminFlash(w, r, "user_deleted")

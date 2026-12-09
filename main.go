@@ -4,18 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"notes-server/internal/auth"
+	"notes-server/internal/blobs"
 	"notes-server/internal/db"
 	"notes-server/internal/handlers"
 	"notes-server/internal/httpx"
@@ -75,6 +78,12 @@ type config struct {
 	TursoURL      string
 	TursoToken    string
 	TursoInterval time.Duration
+
+	// AttachmentsEnabled resta false nelle config costruite a mano nei test: zero-value = allegati spenti.
+	AttachmentsEnabled   bool
+	BlobDir              string
+	AttachmentMaxBytes   int64
+	AttachmentChunkBytes int64
 }
 
 // Segreti di esempio/placeholder che NON devono mai essere accettati.
@@ -91,8 +100,13 @@ func looksInsecure(v string) bool {
 }
 
 const (
-	minJWTSecretLen = 32
-	minAdminPassLen = 12
+	minJWTSecretLen                   = 32
+	minAdminPassLen                   = 12
+	defaultAttachmentMaxBytes   int64 = 100 << 20
+	maxAttachmentMaxBytes       int64 = 2 << 30
+	defaultAttachmentChunkBytes int64 = 4 << 20
+	minAttachmentChunkBytes     int64 = 256 << 10
+	maxAttachmentChunkBytes     int64 = 16 << 20
 )
 
 // loadConfig legge e VALIDA la configurazione. Non esiste più alcun valore
@@ -102,17 +116,21 @@ const (
 // admin, permettendo a chiunque di forgiare token o entrare nella dashboard).
 func loadConfig() (config, error) {
 	c := config{
-		DBPath:          getEnv("DB_PATH", "data/app.db"),
-		JWTSecret:       os.Getenv("JWT_SECRET"),
-		AdminUser:       os.Getenv("ADMIN_USER"),
-		AdminPass:       os.Getenv("ADMIN_PASS"),
-		Port:            getEnv("PORT", "8080"),
-		JWTTTL:          1 * time.Hour,
-		RefreshTTL:      90 * 24 * time.Hour,
-		AdminSessionTTL: 8 * time.Hour,
-		TrustedProxies:  middleware.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES")),
-		TursoURL:        os.Getenv("TURSO_SYNC_URL"),
-		TursoToken:      os.Getenv("TURSO_AUTH_TOKEN"),
+		DBPath:               getEnv("DB_PATH", "data/app.db"),
+		JWTSecret:            os.Getenv("JWT_SECRET"),
+		AdminUser:            os.Getenv("ADMIN_USER"),
+		AdminPass:            os.Getenv("ADMIN_PASS"),
+		Port:                 getEnv("PORT", "8080"),
+		JWTTTL:               1 * time.Hour,
+		RefreshTTL:           90 * 24 * time.Hour,
+		AdminSessionTTL:      8 * time.Hour,
+		TrustedProxies:       middleware.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES")),
+		TursoURL:             os.Getenv("TURSO_SYNC_URL"),
+		TursoToken:           os.Getenv("TURSO_AUTH_TOKEN"),
+		AttachmentsEnabled:   true,
+		BlobDir:              filepath.Join(filepath.Dir(getEnv("DB_PATH", "data/app.db")), "blobs"),
+		AttachmentMaxBytes:   defaultAttachmentMaxBytes,
+		AttachmentChunkBytes: defaultAttachmentChunkBytes,
 	}
 
 	// Header di inoltro: scelta esplicita. Per compatibilità con le
@@ -176,18 +194,43 @@ func loadConfig() (config, error) {
 			log.Printf("SYNC_MAX_BODY_BYTES non valido (%q), uso il default", raw)
 		}
 	}
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("ATTACHMENTS_ENABLED"))); raw == "0" || raw == "false" || raw == "no" || raw == "off" {
+		c.AttachmentsEnabled = false
+	}
+	c.BlobDir = getEnv("BLOB_DIR", filepath.Join(filepath.Dir(c.DBPath), "blobs"))
+	if raw := os.Getenv("ATTACHMENT_MAX_BYTES"); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 && n <= maxAttachmentMaxBytes {
+			c.AttachmentMaxBytes = n
+		} else {
+			log.Printf("ATTACHMENT_MAX_BYTES non valido (%q), uso il default (%d)", raw, defaultAttachmentMaxBytes)
+		}
+	}
+	if raw := os.Getenv("ATTACHMENT_CHUNK_BYTES"); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			if n < minAttachmentChunkBytes {
+				n = minAttachmentChunkBytes
+			}
+			if n > maxAttachmentChunkBytes {
+				n = maxAttachmentChunkBytes
+			}
+			c.AttachmentChunkBytes = n
+		} else {
+			log.Printf("ATTACHMENT_CHUNK_BYTES non valido (%q), uso il default (%d)", raw, defaultAttachmentChunkBytes)
+		}
+	}
 	return c, nil
 }
 
-// healthHandler risponde a /health e /healthz.
-func healthHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	// `caps` e X-Scripta-Proto (Y-14) sono additivi: i campi storici restano
-	// identici e nello stesso ordine; chi non li conosce li ignora. Gli header
-	// vanno impostati PRIMA di WriteHeader, dopo vengono ignorati.
-	w.Header().Set(models.ProtoHeader, strconv.Itoa(models.ServerCaps.Proto))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"status":"ok","name":"Scripta Notes Server","version":"` + serverVersion + `","architecture":"local-first delta-sync (id-based, last-write-wins, server-stamped cursor)","license":"GPL-3.0","credits":{"database":"github.com/tursodatabase/go-libsql","jwt":"github.com/golang-jwt/jwt/v5","security":"golang.org/x/crypto/bcrypt","uuid":"github.com/google/uuid"},"caps":{"proto":` + strconv.Itoa(models.ServerCaps.Proto) + `}}` + "\n"))
+// newHealthHandler risponde a /health e /healthz con le capability effettive del processo.
+func newHealthHandler(caps models.Caps) http.HandlerFunc {
+	capsJSON, _ := json.Marshal(caps)
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set(models.ProtoHeader, strconv.Itoa(caps.Proto))
+		w.WriteHeader(http.StatusOK)
+		body := `{"status":"ok","name":"Scripta Notes Server","version":"` + serverVersion + `","architecture":"local-first delta-sync (id-based, last-write-wins, server-stamped cursor)","license":"GPL-3.0","credits":{"database":"github.com/tursodatabase/go-libsql","jwt":"github.com/golang-jwt/jwt/v5","security":"golang.org/x/crypto/bcrypt","uuid":"github.com/google/uuid"},"caps":` + string(capsJSON) + `}` + "\n"
+		_, _ = w.Write([]byte(body))
+	}
 }
 
 // readyHandler verifica una dipendenza critica con timeout limitato. Non
@@ -209,7 +252,31 @@ func readyHandler(sqlDB *sql.DB) http.HandlerFunc {
 // buildRouter assembla l'intero handler HTTP (rotte + middleware). È separato
 // da main() per poter essere esercitato dai test di integrazione (main_test.go)
 // con un database temporaneo, esattamente come in produzione.
+func newBlobStore(cfg config) *blobs.Store {
+	if !cfg.AttachmentsEnabled {
+		return nil
+	}
+	if cfg.TursoURL != "" {
+		log.Printf("allegati disattivati: la modalità replica Turso non replica i file su disco")
+		return nil
+	}
+	if cfg.BlobDir == "" {
+		log.Printf("allegati disattivati: BLOB_DIR vuota")
+		return nil
+	}
+	store, err := blobs.NewStore(cfg.BlobDir)
+	if err != nil {
+		log.Printf("allegati disattivati: %v", err)
+		return nil
+	}
+	return store
+}
+
 func buildRouter(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions *auth.AdminSessionManager) (http.Handler, error) {
+	return buildRouterWithStore(cfg, sqlDB, tm, adminSessions, newBlobStore(cfg))
+}
+
+func buildRouterWithStore(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions *auth.AdminSessionManager, store *blobs.Store) (http.Handler, error) {
 	usersRepo := db.NewUsersRepo(sqlDB)
 	notesRepo := db.NewNotesRepo(sqlDB)
 	settingsRepo := db.NewSettingsRepo(sqlDB)
@@ -219,6 +286,13 @@ func buildRouter(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions
 	adminHandler, err := handlers.NewAdminHandler(usersRepo, tm, refreshTokensRepo, adminSessions, serverSettingsRepo, cfg.AdminUser, cfg.AdminPass, templatesFS)
 	if err != nil {
 		return nil, fmt.Errorf("caricamento template admin: %w", err)
+	}
+	adminHandler.OnUserDeleted = func(userID string) {
+		if store != nil {
+			if err := store.RemoveUser(userID); err != nil {
+				log.Printf("admin: rimozione allegati utente %s fallita (%T)", shortMaintenanceID(userID), err)
+			}
+		}
 	}
 	authHandler := handlers.NewAuthHandler(usersRepo, tm, refreshTokensRepo, cfg.RefreshTTL)
 	syncHandler := handlers.NewSyncHandler(sqlDB)
@@ -230,6 +304,30 @@ func buildRouter(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions
 	// riporta rapidamente il client sotto il limite. Il toggle globale e le
 	// esenzioni per-utente sono valutati nel handler.
 	syncHandler.UserLimiter = middleware.NewUserRateLimiter(2, 60)
+	attachmentsActive := cfg.AttachmentsEnabled && cfg.BlobDir != "" && cfg.TursoURL == "" && store != nil
+	caps := models.ServerCaps
+	if attachmentsActive {
+		caps.Attachments = true
+	}
+	syncHandler.Caps = caps
+	syncHandler.AttachmentsEnabled = attachmentsActive
+	syncHandler.AttachmentMaxBytes = cfg.AttachmentMaxBytes
+	if syncHandler.AttachmentMaxBytes <= 0 {
+		syncHandler.AttachmentMaxBytes = defaultAttachmentMaxBytes
+	}
+	syncHandler.BlobStore = store
+	blobHandler := handlers.NewBlobHandler(sqlDB, store)
+	blobHandler.Enabled = attachmentsActive
+	blobHandler.UserLimiter = middleware.NewUserRateLimiter(20, 200)
+	blobHandler.Settings = serverSettingsRepo
+	blobHandler.MaxFileBytes = cfg.AttachmentMaxBytes
+	if blobHandler.MaxFileBytes <= 0 {
+		blobHandler.MaxFileBytes = defaultAttachmentMaxBytes
+	}
+	blobHandler.ChunkBytes = cfg.AttachmentChunkBytes
+	if blobHandler.ChunkBytes <= 0 {
+		blobHandler.ChunkBytes = defaultAttachmentChunkBytes
+	}
 	notesHandler := handlers.NewNotesHandler(notesRepo)
 	settingsHandler := handlers.NewSettingsHandler(settingsRepo)
 
@@ -286,14 +384,18 @@ func buildRouter(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions
 	requireJWT := middleware.RequireJWT(tm, usersRepo)
 	mux.Handle("/api/v1/auth/logout-all", requireJWT(http.HandlerFunc(authHandler.LogoutAll)))
 	mux.Handle("/api/v1/sync", requireJWT(http.HandlerFunc(syncHandler.Sync)))
+	mux.Handle("/api/v1/blobs/config", requireJWT(http.HandlerFunc(blobHandler.Config)))
+	mux.Handle("/api/v1/blobs/upload", requireJWT(http.HandlerFunc(blobHandler.Upload)))
+	mux.Handle("/api/v1/blobs/download", requireJWT(http.HandlerFunc(blobHandler.Download)))
 	mux.Handle("/api/v1/ordering/reset", requireJWT(http.HandlerFunc(syncHandler.ResetOrdering)))
 	mux.Handle("/api/v1/notes/download", requireJWT(http.HandlerFunc(notesHandler.DownloadMarkdown)))
 	mux.Handle("GET /api/v1/user/settings", requireJWT(http.HandlerFunc(settingsHandler.GetSettings)))
 	mux.Handle("PUT /api/v1/user/settings", requireJWT(http.HandlerFunc(settingsHandler.UpdateSettings)))
 	mux.Handle("/api/v1/user/settings", requireJWT(http.HandlerFunc(methodNotAllowedJSON)))
 
-	mux.HandleFunc("/healthz", healthHandler)
-	mux.HandleFunc("/health", healthHandler)
+	health := newHealthHandler(caps)
+	mux.HandleFunc("/healthz", health)
+	mux.HandleFunc("/health", health)
 	mux.HandleFunc("/readyz", readyHandler(sqlDB))
 
 	// Timing è il più esterno: misura l'intera richiesta (comprese Gzip e
@@ -340,7 +442,8 @@ func main() {
 	stopRevocationReload := startRevocationReloadLoop(rootCtx, tokenManager, adminSessions)
 	defer stopRevocationReload()
 
-	handler, err := buildRouter(cfg, sqlDB, tokenManager, adminSessions)
+	blobStore := newBlobStore(cfg)
+	handler, err := buildRouterWithStore(cfg, sqlDB, tokenManager, adminSessions, blobStore)
 	if err != nil {
 		log.Fatalf("errore inizializzazione server: %v", err)
 	}
@@ -351,6 +454,10 @@ func main() {
 	// sono LIFO): senza questa attesa il checkpoint/purge potrebbe usare il
 	// pool mentre viene chiuso.
 	defer stopMaintenance()
+	if blobStore != nil {
+		stopAttachmentsMaintenance := startAttachmentsMaintenanceLoop(rootCtx, sqlDB, blobStore)
+		defer stopAttachmentsMaintenance()
+	}
 
 	// Timeout espliciti: senza di essi un client lento (slowloris) può
 	// tenere aperte connessioni all'infinito. ReadTimeout/WriteTimeout sono
@@ -559,4 +666,165 @@ func startTombstonePurgeLoop(ctx context.Context, tm *auth.TokenManager, notesRe
 		cancel()
 		<-done
 	}
+}
+
+// attachmentsMaintenanceInterval mantiene sessioni e file orfani senza bloccare l'avvio.
+const (
+	attachmentsMaintenanceInterval = time.Hour
+	attachmentsOrphanGrace         = 24 * time.Hour
+)
+
+// runAttachmentsMaintenance esegue un passaggio testabile con un orologio fornito dal chiamante.
+// La scansione di file senza riga DB è omessa: senza un indice affidabile dei file validi
+// il rischio di cancellare un blob appena pubblicato è superiore al beneficio del cleanup.
+func runAttachmentsMaintenance(ctx context.Context, sqlDB *sql.DB, store *blobs.Store, now time.Time) {
+	if sqlDB == nil || store == nil {
+		return
+	}
+	repo := db.NewBlobsRepo(sqlDB)
+	nowUnix := now.Unix()
+
+	expired, err := repo.ListExpiredUploads(ctx, nowUnix, 200)
+	if err != nil {
+		log.Printf("manutenzione allegati: lettura sessioni scadute fallita: %v", err)
+	} else {
+		for _, upload := range expired {
+			releaseUser, ok := store.LockUser(ctx, upload.UserID)
+			if !ok {
+				continue
+			}
+			releaseUpload, ok := store.LockUpload(ctx, upload.ID)
+			if !ok {
+				releaseUser()
+				continue
+			}
+			current, readErr := repo.GetUpload(ctx, upload.UserID, upload.ID)
+			if readErr != nil {
+				log.Printf("manutenzione allegati: ricontrollo sessione %s fallito: %v", shortMaintenanceID(upload.ID), readErr)
+			} else if current != nil && current.ExpiresAt <= nowUnix {
+				if err := repo.DeleteUpload(ctx, upload.ID); err != nil {
+					log.Printf("manutenzione allegati: eliminazione sessione %s fallita: %v", shortMaintenanceID(upload.ID), err)
+				} else if err := store.RemovePart(upload.ID); err != nil {
+					log.Printf("manutenzione allegati: rimozione sessione parziale %s fallita (%T)", shortMaintenanceID(upload.ID), err)
+				}
+			}
+			releaseUpload()
+			releaseUser()
+		}
+	}
+
+	parts, err := store.ListParts()
+	if err != nil {
+		log.Printf("manutenzione allegati: lettura parziali fallita (%T)", err)
+	} else {
+		uploadIDs, idsErr := repo.ListUploadIDs(ctx)
+		if idsErr != nil {
+			log.Printf("manutenzione allegati: lettura ID sessioni fallita: %v", idsErr)
+		} else {
+			cutoff := now.Add(-time.Hour)
+			for id, modified := range parts {
+				if _, exists := uploadIDs[id]; exists || !modified.Before(cutoff) {
+					continue
+				}
+				releaseUpload, ok := store.LockUpload(ctx, id)
+				if !ok {
+					continue
+				}
+				exists, checkErr := repo.UploadIDExists(ctx, id)
+				if checkErr != nil {
+					log.Printf("manutenzione allegati: ricontrollo parziale %s fallito: %v", shortMaintenanceID(id), checkErr)
+				} else if !exists {
+					if err := store.RemovePart(id); err != nil {
+						log.Printf("manutenzione allegati: rimozione parziale orfano %s fallita (%T)", shortMaintenanceID(id), err)
+					}
+				}
+				releaseUpload()
+			}
+		}
+	}
+
+	orphans, err := repo.ListOrphanBlobs(ctx, now.Add(-attachmentsOrphanGrace).Unix(), 200)
+	if err != nil {
+		log.Printf("manutenzione allegati: lettura blob orfani fallita: %v", err)
+	} else {
+		for _, blob := range orphans {
+			// Lo stesso lock serializza questo cleanup con POST/finalizzazione,
+			// sync e cancellazione account per evitare di rimuovere un nuovo upload.
+			releaseUser, ok := store.LockUser(ctx, blob.UserID)
+			if !ok {
+				continue
+			}
+			tx, txErr := sqlDB.BeginTx(ctx, nil)
+			if txErr != nil {
+				releaseUser()
+				log.Printf("manutenzione allegati: avvio transazione blob %s fallito: %v", shortMaintenanceID(blob.SHA256), txErr)
+				continue
+			}
+			deleted, deleteErr := db.NewBlobsRepo(tx).DeleteBlobIfUnreferenced(ctx, blob.UserID, blob.SHA256)
+			if deleteErr != nil || !deleted {
+				_ = tx.Rollback()
+				releaseUser()
+				if deleteErr != nil {
+					log.Printf("manutenzione allegati: ricontrollo blob %s fallito: %v", shortMaintenanceID(blob.SHA256), deleteErr)
+				}
+				continue
+			}
+			if commitErr := tx.Commit(); commitErr != nil {
+				releaseUser()
+				log.Printf("manutenzione allegati: commit rimozione blob %s fallito: %v", shortMaintenanceID(blob.SHA256), commitErr)
+				continue
+			}
+			// L'utente resta bloccato fino alla rimozione del file: nessun
+			// finalizzatore può pubblicare lo stesso SHA in questa finestra.
+			if removeErr := store.Remove(blob.UserID, blob.SHA256); removeErr != nil {
+				log.Printf("manutenzione allegati: rimozione blob orfano %s fallita (%T)", shortMaintenanceID(blob.SHA256), removeErr)
+			}
+			releaseUser()
+		}
+	}
+
+	latestStamp, err := db.NewSyncStateRepo(sqlDB).GetInt(ctx, db.StampLastKey)
+	if err != nil {
+		log.Printf("manutenzione allegati: lettura ultimo stamp fallita, purge tombstone saltata: %v", err)
+	} else if latestStamp > 0 {
+		if _, err := db.NewAttachmentsRepo(sqlDB).PurgeExpiredTombstones(ctx, tombstonePurgeCutoff(latestStamp)); err != nil {
+			log.Printf("manutenzione allegati: purge tombstone fallita: %v", err)
+		}
+	}
+}
+
+// startAttachmentsMaintenanceLoop esegue subito e poi ogni ora la manutenzione allegati.
+func startAttachmentsMaintenanceLoop(ctx context.Context, sqlDB *sql.DB, store *blobs.Store) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		run := func() {
+			maintenanceCtx, maintenanceCancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer maintenanceCancel()
+			runAttachmentsMaintenance(maintenanceCtx, sqlDB, store, time.Now())
+		}
+		run()
+		ticker := time.NewTicker(attachmentsMaintenanceInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				run()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func shortMaintenanceID(value string) string {
+	if len(value) > 8 {
+		return value[:8]
+	}
+	return value
 }

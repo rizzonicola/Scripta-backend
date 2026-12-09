@@ -10,6 +10,10 @@ services:
       - "127.0.0.1:${PORT:-8080}:${PORT:-8080}"
     environment:
       DB_PATH: /data/app.db
+      BLOB_DIR: "${BLOB_DIR:-/data/blobs}"
+      ATTACHMENTS_ENABLED: "${ATTACHMENTS_ENABLED:-}"
+      ATTACHMENT_MAX_BYTES: "${ATTACHMENT_MAX_BYTES:-}"
+      ATTACHMENT_CHUNK_BYTES: "${ATTACHMENT_CHUNK_BYTES:-}"
       PORT: "${PORT:-8080}"
       # OBBLIGATORI, nessun default: se mancano `docker compose up` fallisce
       # e il server rifiuta comunque valori d'esempio/troppo corti.

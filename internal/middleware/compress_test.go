@@ -129,3 +129,28 @@ func TestGzipSkipsWhenQZeroOrNotAccepted(t *testing.T) {
 		}
 	}
 }
+
+func TestGzipSkipsBlobRoutesButCompressesSync(t *testing.T) {
+	for _, path := range []string{"/api/v1/blobs/config", "/api/v1/blobs/download?sha256=x"} {
+		handler := Gzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "payload")
+		}))
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Content-Encoding"); got != "" {
+			t.Errorf("%s: Content-Encoding = %q, want empty", path, got)
+		}
+	}
+	handler := Gzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "payload")
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sync", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("sync Content-Encoding = %q, want gzip", got)
+	}
+}

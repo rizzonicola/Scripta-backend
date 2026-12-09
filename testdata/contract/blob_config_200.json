@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "max_file_bytes": 104857600,
+  "chunk_bytes": 4194304,
+  "min_chunk_bytes": 262144,
+  "max_chunk_bytes": 16777216,
+  "allowed_mime": ["application/pdf", "image/jpeg", "image/png", "image/webp", "image/gif"],
+  "upload_ttl_seconds": 86400
+}

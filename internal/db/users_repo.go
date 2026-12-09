@@ -267,14 +267,11 @@ func scanUserRow(row interface {
 	return &u, nil
 }
 
-// Delete rimuove definitivamente un utente dal database. Grazie ai vincoli
-// "ON DELETE CASCADE" definiti sulle tabelle folders, notes e user_settings
-// (vedi internal/db/db.go, sempre con PRAGMA foreign_keys=ON attivo su ogni
-// connessione), questa singola DELETE elimina in cascata anche tutte le
-// cartelle, il contenuto di tutte le note (che vive nel DB, non più su
-// filesystem) e le impostazioni dell'utente: è l'UNICA operazione
-// necessaria per una cancellazione account completa e atomica, senza alcun
-// residuo su disco da ripulire separatamente.
+// Delete rimuove definitivamente un utente dal database. I vincoli
+// "ON DELETE CASCADE" eliminano in modo atomico cartelle, note, allegati,
+// indice blob, sessioni upload e impostazioni (PRAGMA foreign_keys è attivo
+// su ogni connessione). I file blob sono esterni al DB: il livello HTTP
+// esegue separatamente Store.RemoveUser dopo il successo di questa DELETE.
 func (r *UsersRepo) Delete(ctx context.Context, userID string) error {
 	res, err := r.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, userID)
 	if err != nil {

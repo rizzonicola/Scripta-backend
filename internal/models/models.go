@@ -19,8 +19,9 @@ type User struct {
 	// StorageQuotaBytes è il tetto dello spazio di sincronizzazione
 	// dell'account. 0 = illimitato (restano i limiti fisici del server).
 	StorageQuotaBytes int64
-	// StorageUsageBytes è lo spazio attualmente occupato da note e cartelle
-	// attive. Valorizzato solo da UsersRepo.List (dashboard admin).
+	// StorageUsageBytes è lo spazio conteggiato dalla quota: note e cartelle,
+	// blob completati e metadati allegati (tombstone inclusi). Valorizzato solo
+	// da UsersRepo.List (dashboard admin).
 	StorageUsageBytes int64
 }
 
@@ -29,11 +30,10 @@ type User struct {
 // NOTA ARCHITETTURALE: la gerarchia è interamente ID-based. Una cartella non
 // ha alcun concetto di "percorso" testuale: la sua posizione nell'albero è
 // determinata unicamente da ParentID (nil per una cartella radice). Spostare
-// una cartella significa scrivere un nuovo ParentID, punto: nessun rename,
-// nessuna riscrittura ricorsiva di percorsi figli, nessuna corsa con il
-// filesystem. Il contenuto delle note vive direttamente nel database (vedi
-// Note.Content), quindi non esiste più un filesystem per-utente da tenere in
-// sincrono con i metadati: i metadati SONO l'unica fonte di verità.
+// una cartella significa scrivere un nuovo ParentID: nessun rename o riscrittura
+// di percorsi figli. Il contenuto delle note vive nel database (Note.Content);
+// i byte degli allegati vivono invece nello store blob, in percorsi derivati
+// esclusivamente da user_id e SHA-256, mai dalla gerarchia delle cartelle.
 type Folder struct {
 	ID        string
 	UserID    string
@@ -45,8 +45,8 @@ type Folder struct {
 }
 
 // Note rappresenta una nota. Il contenuto Markdown è una colonna del
-// database (Content), non un file su disco: questo elimina ogni necessità
-// di risolvere/validare percorsi e ogni possibilità di path traversal.
+// database (Content), non un file su disco: per le note non esistono percorsi
+// filesystem da risolvere. Gli allegati usano invece lo store blob separato.
 type Note struct {
 	ID         string
 	UserID     string
@@ -100,6 +100,72 @@ type NoteDTO struct {
 	DeletedAt  *int64  `json:"deleted_at"`
 }
 
+// AttachmentDTO è la rappresentazione JSON dei metadati di un allegato.
+type AttachmentDTO struct {
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	FolderID   *string `json:"folder_id"`
+	Kind       string  `json:"kind"`
+	Mime       string  `json:"mime"`
+	SizeBytes  int64   `json:"size_bytes"`
+	SHA256     string  `json:"sha256"`
+	IsFavorite bool    `json:"is_favorite"`
+	IsPinned   bool    `json:"is_pinned"`
+	CreatedAt  int64   `json:"created_at"`
+	UpdatedAt  int64   `json:"updated_at"`
+	DeletedAt  *int64  `json:"deleted_at"`
+}
+
+// Attachment è una riga di metadati allegato persistita per utente.
+type Attachment struct {
+	ID         string
+	UserID     string
+	Name       string
+	FolderID   *string
+	Kind       string
+	Mime       string
+	SizeBytes  int64
+	SHA256     string
+	IsFavorite bool
+	IsPinned   bool
+	CreatedAt  int64
+	UpdatedAt  int64
+	SyncedAt   int64
+	DeletedAt  *int64
+}
+
+// Blob indicizza il contenuto completato sul filesystem per un singolo utente.
+type Blob struct {
+	UserID    string
+	SHA256    string
+	Mime      string
+	SizeBytes int64
+	CreatedAt int64
+}
+
+// BlobUpload rappresenta una sessione di upload riprendibile.
+type BlobUpload struct {
+	ID        string
+	UserID    string
+	SHA256    string
+	MimeHint  string
+	SizeBytes int64
+	CreatedAt int64
+	UpdatedAt int64
+	ExpiresAt int64
+}
+
+// BlobConfigResponse pubblica limiti e formati supportati dalle rotte blob.
+type BlobConfigResponse struct {
+	Enabled          bool     `json:"enabled"`
+	MaxFileBytes     int64    `json:"max_file_bytes"`
+	ChunkBytes       int64    `json:"chunk_bytes"`
+	MinChunkBytes    int64    `json:"min_chunk_bytes"`
+	MaxChunkBytes    int64    `json:"max_chunk_bytes"`
+	AllowedMIME      []string `json:"allowed_mime"`
+	UploadTTLSeconds int64    `json:"upload_ttl_seconds"`
+}
+
 // SyncRequest è il body di POST /api/v1/sync.
 //
 // LastSyncedAt è il "cursore" di pull del client: il server_time (unix
@@ -107,11 +173,16 @@ type NoteDTO struct {
 // confronta SOLO con synced_at (stamp del server). Folders e Notes sono le
 // entità modificate localmente e non ancora inviate: il client le individua
 // con un flag "dirty" locale, NON confrontando il proprio updated_at con il
-// cursore (orologi diversi: con clock skew si perderebbero modifiche).
+// cursore (orologi diversi: con clock skew si perderebbero modifiche). Gli
+// allegati sono inclusi solo quando il client invia esplicitamente la chiave
+// attachments, anche se l'array è vuoto.
 type SyncRequest struct {
-	LastSyncedAt int64       `json:"last_synced_at"`
-	Folders      []FolderDTO `json:"folders"`
-	Notes        []NoteDTO   `json:"notes"`
+	LastSyncedAt int64           `json:"last_synced_at"`
+	Folders      []FolderDTO     `json:"folders"`
+	Notes        []NoteDTO       `json:"notes"`
+	Attachments  []AttachmentDTO `json:"attachments,omitempty"`
+	// AttachmentsOptIn distingue una chiave assente da un array presente ma vuoto.
+	AttachmentsOptIn bool `json:"-"`
 	// Ordering è presente SOLO quando il client ha modifiche locali di
 	// posizionamento da inviare. Assente = non toccare lo stato del server.
 	Ordering *OrderingPush `json:"ordering,omitempty"`
@@ -148,10 +219,11 @@ type StorageInfo struct {
 // l'unico orologio che conta per il cursore; updated_at (orologio del
 // client) serve solo alla risoluzione LWW.
 //
-// Folders e Notes contengono TUTTE le entità dell'utente con
-// synced_at in (SyncRequest.LastSyncedAt, ServerTime], calcolato DOPO aver
-// applicato le modifiche push del client in questa stessa richiesta. Questo include, in
-// un colpo solo:
+// Folders e Notes contengono le entità dell'utente con synced_at in
+// (SyncRequest.LastSyncedAt, ServerTime], calcolato DOPO aver applicato il
+// push. Attachments segue lo stesso intervallo, ma è presente solo quando il
+// client ha richiesto l'opt-in e il server annuncia la capability. La pull
+// include in un colpo solo:
 //   - le modifiche remote arrivate da altri dispositivi dall'ultima sync;
 //   - le voci che il client ha appena inviato e che sono state accettate
 //     (utile come conferma/eco, il client può ignorarle o usarle per
@@ -176,7 +248,9 @@ type SyncResponse struct {
 	FullResync bool        `json:"full_resync"`
 	Folders    []FolderDTO `json:"folders"`
 	Notes      []NoteDTO   `json:"notes"`
-	Caps       Caps        `json:"caps"`
+	// Puntatore necessario: nil omette la chiave, mentre &[] serializza attachments: [].
+	Attachments *[]AttachmentDTO `json:"attachments,omitempty"`
+	Caps        Caps             `json:"caps"`
 	// Ordering è sempre presente nei server che supportano la funzione:
 	// assente = server precedente, quindi il client non deve applicare nulla.
 	Ordering *OrderingState `json:"ordering,omitempty"`
@@ -193,13 +267,14 @@ const ProtoHeader = "X-Scripta-Proto"
 // chiave sconosciuta si ignora, e un client che non vede una capability si
 // comporta come con il server 2.1.0.
 //
-// Oggi esiste solo Proto. Le altre chiavi previste (req_gzip, page, echo_opt,
-// renew) si aggiungeranno SOLO insieme alla funzione che annunciano: dichiararne
-// una non implementata farebbe usare al client una funzione che non c'è.
+// Attachments viene emessa solo quando il filesystem blob è disponibile e la
+// funzione è attiva. Le altre chiavi previste (req_gzip, page, echo_opt, renew)
+// si aggiungeranno SOLO insieme alla funzione che annunciano.
 type Caps struct {
 	// Proto è la versione del contratto: 1 = server senza caps (2.1.0 e
 	// precedenti, mai emesso), 2 = server che annuncia le caps.
-	Proto int `json:"proto"`
+	Proto       int  `json:"proto"`
+	Attachments bool `json:"attachments,omitempty"`
 }
 
 // ServerCaps sono le capability di questo binario.
@@ -208,7 +283,7 @@ var ServerCaps = Caps{Proto: 2}
 // RejectedItem descrive un singolo record del batch di push rifiutato dal
 // server (es. folder_id/parent_id inesistente o di un altro utente).
 type RejectedItem struct {
-	Kind   string `json:"kind"` // "folder" | "note"
+	Kind   string `json:"kind"` // "folder" | "note" | "attachment"
 	ID     string `json:"id"`
 	Reason string `json:"reason"`
 }
