@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -340,4 +341,58 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// blockingDownloadWriter segnala il primo Write e resta bloccato: simula un
+// download lento che in passato teneva il lock di lettura per tutta la risposta.
+type blockingDownloadWriter struct {
+	header  http.Header
+	started chan struct{}
+	unblock chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingDownloadWriter) Header() http.Header { return w.header }
+func (w *blockingDownloadWriter) WriteHeader(int)     {}
+func (w *blockingDownloadWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.started) })
+	<-w.unblock
+	return len(p), nil
+}
+
+func TestDownloadReleasesReadLockBeforeServingBody(t *testing.T) {
+	f := newBlobHandlerFixture(t)
+	content := []byte("%PDF-1.7\ndownload lento")
+	sha := blobSHA(content)
+	id, _ := createBlobSession(t, f, content, sha)
+	if resp := patchBlob(t, f, id, 0, content); resp.Code != http.StatusOK {
+		t.Fatalf("finalizzazione: status=%d body=%s", resp.Code, resp.Body.String())
+	}
+
+	w := &blockingDownloadWriter{header: make(http.Header), started: make(chan struct{}), unblock: make(chan struct{})}
+	done := make(chan struct{})
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/blobs/download?sha256="+sha, nil).WithContext(f.ctx)
+	go func() {
+		defer close(done)
+		f.h.Download(w, req)
+	}()
+	select {
+	case <-w.started:
+	case <-time.After(2 * time.Second):
+		close(w.unblock)
+		t.Fatal("il download non ha iniziato a scrivere")
+	}
+
+	// Mentre il body è in scrittura il lock esclusivo deve essere disponibile:
+	// il lock di lettura è stato rilasciato subito dopo l'apertura del file.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	release, ok := f.store.LockUser(ctx, f.userID)
+	if !ok {
+		close(w.unblock)
+		t.Fatal("LockUser bloccato durante il download: lock di lettura ancora tenuto")
+	}
+	release()
+	close(w.unblock)
+	<-done
 }

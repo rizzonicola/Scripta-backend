@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -665,13 +666,16 @@ func (h *BlobHandler) Download(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Il lock condiviso mantiene il file stabile per tutta la risposta Range;
-	// i download restano concorrenti, mentre sync e cleanup richiedono il lock esclusivo.
+	// Il lock condiviso serve solo finché il file è aperto: su Linux l'inode
+	// resta leggibile anche se un writer lo rimuove dopo l'apertura. Tenerlo
+	// durante ServeContent (fino a 15 minuti) bloccherebbe sync e manutenzione.
 	releaseRead, ok := h.Store.RLockUser(r.Context(), userID)
 	if !ok {
 		return
 	}
-	defer releaseRead()
+	var releaseOnce sync.Once
+	releaseReadOnce := func() { releaseOnce.Do(releaseRead) }
+	defer releaseReadOnce()
 	rc := http.NewResponseController(w)
 	deadline := time.Now().Add(15 * time.Minute)
 	_ = rc.SetReadDeadline(deadline)
@@ -715,6 +719,8 @@ func (h *BlobHandler) Download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Disposition", attachmentContentDisposition(name))
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	// File aperto e header pronti: da qui il lock non protegge più nulla.
+	releaseReadOnce()
 	http.ServeContent(w, r, "", info.ModTime(), f)
 }
 
