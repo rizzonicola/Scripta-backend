@@ -167,6 +167,10 @@ func OpenWithConfig(cfg Config) (*sql.DB, error) {
 		return closeOnError(err)
 	}
 
+	// Rileva sul motore reale se octet_length è disponibile: la formula della
+	// quota ne dipende e un binding più vecchio deve continuare a funzionare.
+	detectUsageFunctions(conn)
+
 	if err := migrate(conn); err != nil {
 		return closeOnError(fmt.Errorf("migrate: %w", err))
 	}
