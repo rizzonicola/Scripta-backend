@@ -7,6 +7,46 @@ import (
 	"time"
 )
 
+func TestLimiterStaleAfterIsDerivedFromRefillTime(t *testing.T) {
+	cases := []struct {
+		rate, burst float64
+		want        time.Duration
+	}{
+		{0.5, 5, time.Minute},  // login: 20 s -> minimo 1 min
+		{2, 60, time.Minute},   // sync: 60 s
+		{20, 200, time.Minute}, // blob: 20 s -> minimo 1 min
+		{1, 120, 4 * time.Minute},
+		{0, 1, time.Minute}, // rate non valido: niente divisione per zero
+	}
+	for _, c := range cases {
+		if got := limiterStaleAfter(c.rate, c.burst); got != c.want {
+			t.Errorf("limiterStaleAfter(%v, %v) = %s, atteso %s", c.rate, c.burst, got, c.want)
+		}
+	}
+}
+
+func TestKeyedRateLimiterFullAdmitsNewKeyAfterPrune(t *testing.T) {
+	limiter := newKeyedRateLimiter(1, 1, time.Minute)
+	old := time.Now().Add(-2 * time.Minute)
+	limiter.mu.Lock()
+	for i := 0; i < maxRateLimitEntries; i++ {
+		limiter.entries[fmt.Sprintf("old-%d", i)] = &rateLimitEntry{tokens: 1, lastSeen: old}
+	}
+	limiter.nextPrune = time.Now().Add(-time.Second)
+	limiter.mu.Unlock()
+
+	// La tabella è piena ma tutte le entry sono più vecchie di staleAfter:
+	// il prune on-demand deve liberare spazio e ammettere la chiave nuova.
+	if !limiter.allow("nuova") {
+		t.Fatal("una chiave nuova deve essere ammessa dopo il prune delle entry scadute")
+	}
+	limiter.mu.Lock()
+	defer limiter.mu.Unlock()
+	if len(limiter.entries) != 1 {
+		t.Fatalf("entry residue: %d, attesa solo quella nuova", len(limiter.entries))
+	}
+}
+
 func TestKeyedRateLimiterConsumesBurstAndSeparatesKeys(t *testing.T) {
 	limiter := newKeyedRateLimiter(0, 1, time.Hour)
 	if !limiter.allow("a") {

@@ -19,7 +19,7 @@ import (
 // Implementazione volutamente senza dipendenze esterne (niente
 // golang.org/x/time/rate): un semplice token bucket per chiave.
 func RateLimit(ratePerSec, burst float64, ips *ClientIPResolver) func(http.Handler) http.Handler {
-	limiter := newKeyedRateLimiter(ratePerSec, burst, 30*time.Minute)
+	limiter := newKeyedRateLimiter(ratePerSec, burst, limiterStaleAfter(ratePerSec, burst))
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// ips == nil => nessun proxy fidato: si usa solo r.RemoteAddr
@@ -45,7 +45,7 @@ type UserRateLimiter struct {
 }
 
 func NewUserRateLimiter(ratePerSec, burst float64) *UserRateLimiter {
-	return &UserRateLimiter{limiter: newKeyedRateLimiter(ratePerSec, burst, 30*time.Minute)}
+	return &UserRateLimiter{limiter: newKeyedRateLimiter(ratePerSec, burst, limiterStaleAfter(ratePerSec, burst))}
 }
 
 func (l *UserRateLimiter) Allow(userID string) bool {
@@ -61,12 +61,27 @@ type rateLimitEntry struct {
 }
 
 const (
-	rateLimitPruneInterval = 5 * time.Minute
+	rateLimitPruneInterval = 1 * time.Minute
 	// Un client non autenticato può scegliere liberamente molti indirizzi
 	// sorgente solo se il proxy non è configurato correttamente. Il tetto
 	// limita comunque la memoria trattenuta da chiavi distinte.
 	maxRateLimitEntries = 10000
 )
+
+// limiterStaleAfter è il tempo dopo il quale un bucket è di nuovo pieno
+// (burst/ratePerSec per riempirsi): da quel momento è indistinguibile da una
+// chiave assente, quindi eliminarlo non cambia nessuna decisione. Prima era
+// fissato a 30 minuti: con la tabella piena (10.000 chiavi) ogni client nuovo
+// restava rifiutato finché il prune non svuotava la mappa.
+func limiterStaleAfter(ratePerSec, burst float64) time.Duration {
+	stale := time.Minute
+	if ratePerSec > 0 {
+		if d := time.Duration(2 * burst / ratePerSec * float64(time.Second)); d > stale {
+			stale = d
+		}
+	}
+	return stale
+}
 
 // keyedRateLimiter implementa un token bucket per chiave con refill continuo.
 // La pulizia è on-demand: non crea goroutine/ticker per ogni router/limiter.
