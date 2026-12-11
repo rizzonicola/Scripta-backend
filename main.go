@@ -534,6 +534,17 @@ const walCheckpointInterval = 1 * time.Hour
 // (incremental_vacuum) + checkpoint del WAL.
 const tombstonePurgeInterval = 24 * time.Hour
 
+// tombstonePurgeTimeout è il tempo massimo di un giro di hard-delete. Con i
+// lotti il progresso resta anche se scade; in quel caso si riprova prima
+// (tombstonePurgeRetryInterval) invece di lasciare l'arretrato fermo 24 h.
+const (
+	tombstonePurgeTimeout       = 5 * time.Minute
+	tombstonePurgeRetryInterval = 10 * time.Minute
+	// Il primo giro parte dopo il warm-up: all'avvio il server sta già
+	// migrando/leggendo il DB e non conviene mettersi in coda su ogni lotto.
+	tombstonePurgeStartupDelay = 60 * time.Second
+)
+
 // revocationReloadInterval è ogni quanto un processo rilegge dal DB le
 // revoche scritte da altre istanze. Con una sola istanza il costo è una query
 // ogni 30 s; con più istanze limita la finestra di revoca non immediata.
@@ -586,14 +597,15 @@ func tombstonePurgeCutoff(latestStamp int64) int64 {
 // startTombstonePurgeLoop avvia una goroutine in background con due cicli
 // indipendenti:
 //
-//   - ogni tombstonePurgeInterval (e una volta subito all'avvio, per ripulire
-//     eventuale arretrato): rimuove definitivamente dal database le cartelle
-//     e le note il cui tombstone è stato accettato dal server (synced_at) da
-//     più di db.TombstoneRetention, pota le revoche JWT scadute, poi
-//     – solo in modalità locale pura (isLocalDB) e solo se qualcosa è stato
-//     effettivamente cancellato – recupera lo spazio liberato sul file .db
-//     con un incremental_vacuum, e in ogni caso tenta un wal_checkpoint
-//     (TRUNCATE) per tenere sotto controllo anche app.db-wal.
+//   - ogni tombstonePurgeInterval: rimuove a lotti dal database le cartelle e
+//     le note il cui tombstone è stato accettato dal server (synced_at) da più
+//     di db.TombstoneRetention, pota le revoche JWT scadute, poi – solo in
+//     modalità locale pura (isLocalDB) e solo se il giro è completato e
+//     qualcosa è stato effettivamente cancellato – recupera lo spazio
+//     liberato con un incremental_vacuum, e in ogni caso tenta un
+//     wal_checkpoint (TRUNCATE) per tenere sotto controllo app.db-wal. Se il
+//     giro esaurisce il tempo a disposizione con tombstone residui, riprova
+//     dopo tombstonePurgeRetryInterval invece di aspettare 24 h.
 //   - ogni walCheckpointInterval: solo wal_checkpoint(TRUNCATE), per non
 //     lasciare che il WAL cresca troppo tra un ciclo di purge e l'altro.
 //
@@ -604,8 +616,10 @@ func tombstonePurgeCutoff(latestStamp int64) int64 {
 // vengono solo loggati, il giro successivo riprova.
 func startTombstonePurgeLoop(ctx context.Context, tm *auth.TokenManager, notesRepo *db.NotesRepo, foldersRepo *db.FoldersRepo, refreshTokensRepo *db.RefreshTokensRepo, sqlDB *sql.DB, isLocalDB bool) func() {
 	ctx, cancel := context.WithCancel(ctx)
-	purgeAndReclaim := func() {
-		purgeCtx, purgeCancel := context.WithTimeout(ctx, 30*time.Second)
+	// Restituisce true se il giro è stato interrotto dal timeout con lavoro
+	// potenzialmente rimasto.
+	purgeAndReclaim := func() bool {
+		purgeCtx, purgeCancel := context.WithTimeout(ctx, tombstonePurgeTimeout)
 		defer purgeCancel()
 
 		var nDeleted, fDeleted int64
@@ -621,24 +635,31 @@ func startTombstonePurgeLoop(ctx context.Context, tm *auth.TokenManager, notesRe
 
 			nDeleted, err = notesRepo.PurgeExpiredTombstones(purgeCtx, cutoff)
 			if err != nil {
-				log.Printf("purge tombstone note fallito: %v", err)
+				log.Printf("purge tombstone note interrotta dopo %d rimosse: %v", nDeleted, err)
 			} else if nDeleted > 0 {
 				log.Printf("purge tombstone: rimosse %d note cancellate da oltre %s (+ margine)", nDeleted, db.TombstoneRetention)
 			}
 
 			fDeleted, err = foldersRepo.PurgeExpiredTombstones(purgeCtx, cutoff)
 			if err != nil {
-				log.Printf("purge tombstone cartelle fallito: %v", err)
+				log.Printf("purge tombstone cartelle interrotta dopo %d rimosse: %v", fDeleted, err)
 			} else if fDeleted > 0 {
 				log.Printf("purge tombstone: rimosse %d cartelle cancellate da oltre %s (+ margine)", fDeleted, db.TombstoneRetention)
 			}
 		}
+		interrupted := purgeCtx.Err() != nil && ctx.Err() == nil
+		if interrupted {
+			log.Printf("purge tombstone non completata entro %s: riprovo tra %s", tombstonePurgeTimeout, tombstonePurgeRetryInterval)
+		}
 
 		maintCtx, maintCancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer maintCancel()
-		if err := db.RunMaintenance(maintCtx, sqlDB, isLocalDB, nDeleted+fDeleted > 0); err != nil {
+		// Con la purge interrotta il vacuum resta al giro che completerà:
+		// intanto recuperare le pagine liberate parzialmente è solo lavoro.
+		if err := db.RunMaintenance(maintCtx, sqlDB, isLocalDB, !interrupted && nDeleted+fDeleted > 0); err != nil {
 			log.Printf("manutenzione DB (incremental_vacuum/wal_checkpoint) fallita, verrà ritentata al prossimo giro: %v", err)
 		}
+		return interrupted
 	}
 
 	checkpointOnly := func() {
@@ -662,11 +683,11 @@ func startTombstonePurgeLoop(ctx context.Context, tm *auth.TokenManager, notesRe
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		purgeAndReclaim()
+		// Le revoche scadute non hanno bisogno di attendere il warm-up.
 		purgeExpiredTokens()
 
-		purgeTicker := time.NewTicker(tombstonePurgeInterval)
-		defer purgeTicker.Stop()
+		purgeTimer := time.NewTimer(tombstonePurgeStartupDelay)
+		defer purgeTimer.Stop()
 		checkpointTicker := time.NewTicker(walCheckpointInterval)
 		defer checkpointTicker.Stop()
 
@@ -674,9 +695,13 @@ func startTombstonePurgeLoop(ctx context.Context, tm *auth.TokenManager, notesRe
 			select {
 			case <-ctx.Done():
 				return
-			case <-purgeTicker.C:
-				purgeAndReclaim()
+			case <-purgeTimer.C:
+				next := tombstonePurgeInterval
+				if purgeAndReclaim() {
+					next = tombstonePurgeRetryInterval
+				}
 				purgeExpiredTokens()
+				purgeTimer.Reset(next)
 			case <-checkpointTicker.C:
 				checkpointOnly()
 			}
