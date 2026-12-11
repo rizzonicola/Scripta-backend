@@ -389,6 +389,29 @@ func (h *BlobHandler) patchUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	userID, _ := middleware.UserIDFromContext(r.Context())
+
+	// Legge il body PRIMA dei lock: la rete lenta non deve bloccare sync,
+	// download o altri upload dello stesso utente. Il budget limita la somma
+	// dei buffer; un client disconnesso libera subito il peso.
+	if !chunkBudget.acquire(r.Context(), r.ContentLength) {
+		return
+	}
+	defer chunkBudget.release(r.ContentLength)
+	buf := make([]byte, r.ContentLength)
+	n, readErr := io.ReadFull(http.MaxBytesReader(w, r.Body, r.ContentLength), buf)
+	if readErr != nil {
+		if r.Context().Err() != nil {
+			// Disconnessione: niente lock, il client si riallinea con HEAD.
+			return
+		}
+		if n == 0 {
+			writeChunkReadError(w, readErr)
+			return
+		}
+		// Lettura parziale con context vivo: conserva il progresso come
+		// prima, poi risponde 400 (o 507 se il disco è pieno).
+	}
+
 	releaseUser, ok := h.userLocks.acquire(r.Context(), userID)
 	if !ok {
 		return
@@ -449,11 +472,10 @@ func (h *BlobHandler) patchUpload(w http.ResponseWriter, r *http.Request) {
 		writeBlobStorageError(w, err)
 		return
 	}
-	n, copyErr := io.Copy(f, http.MaxBytesReader(w, r.Body, r.ContentLength))
-	if copyErr != nil || n != r.ContentLength {
+	if _, writeErr := f.Write(buf[:n]); writeErr != nil {
 		_ = f.Sync()
 		_ = f.Close()
-		if isNoSpaceError(copyErr) {
+		if isNoSpaceError(writeErr) {
 			httpx.WriteErrorCode(w, http.StatusInsufficientStorage, "spazio disco insufficiente", "insufficient_storage")
 		} else {
 			httpx.WriteErrorCode(w, http.StatusBadRequest, "blocco upload incompleto", "invalid_request")
@@ -469,7 +491,11 @@ func (h *BlobHandler) patchUpload(w http.ResponseWriter, r *http.Request) {
 		writeBlobStorageError(w, err)
 		return
 	}
-	newOffset := current + n
+	if readErr != nil {
+		writeChunkReadError(w, readErr)
+		return
+	}
+	newOffset := current + int64(n)
 	now := h.now().Unix()
 	if err := repo.TouchUpload(r.Context(), id, now, now+int64(h.uploadTTL().Seconds())); err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "errore aggiornamento sessione upload")
@@ -730,6 +756,15 @@ func attachmentContentDisposition(name string) string {
 		filename = "blob"
 	}
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, filename, encodeRFC5987(filename))
+}
+
+// writeChunkReadError mantiene la risposta storica per un blocco incompleto.
+func writeChunkReadError(w http.ResponseWriter, err error) {
+	if isNoSpaceError(err) {
+		httpx.WriteErrorCode(w, http.StatusInsufficientStorage, "spazio disco insufficiente", "insufficient_storage")
+		return
+	}
+	httpx.WriteErrorCode(w, http.StatusBadRequest, "blocco upload incompleto", "invalid_request")
 }
 
 func writeUploadNotFound(w http.ResponseWriter) {
