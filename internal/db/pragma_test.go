@@ -36,6 +36,11 @@ func TestPragma_ValgonoSuOgniConnessioneFisica(t *testing.T) {
 		if got := pragmaInt(t, conn, "foreign_keys"); got != 1 {
 			t.Errorf("%s: foreign_keys=%d, atteso 1", fase, got)
 		}
+		// SCR-19: limite del WAL dopo i checkpoint; cache_size 32 MiB è
+		// stato scartato perché non ha dato guadagno misurabile.
+		if got := pragmaInt(t, conn, "journal_size_limit"); got != 67108864 {
+			t.Errorf("%s: journal_size_limit=%d, atteso 67108864 (64 MiB)", fase, got)
+		}
 	}
 
 	check("prima connessione")

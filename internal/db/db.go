@@ -63,6 +63,10 @@ var pragmaStatements = []string{
 	"PRAGMA busy_timeout=5000;",  // attende fino a 5s prima di "database is locked"
 	"PRAGMA journal_mode=WAL;",   // lettori non bloccano lo scrittore (e viceversa)
 	"PRAGMA synchronous=NORMAL;", // sicuro in WAL, fsync solo ai checkpoint
+	// Dopo un checkpoint il WAL viene troncato a ≤ 64 MiB invece di restare
+	// alla dimensione di picco fino al checkpoint orario. Nessun costo in
+	// memoria: cache_size 32 MiB è stato misurato senza guadagno (SCR-19).
+	"PRAGMA journal_size_limit=67108864;",
 	foreignKeysPragma,
 }
 
