@@ -728,6 +728,13 @@ func (h *SyncHandler) process(ctx context.Context, userID string, req *models.Sy
 	return h.processLocked(ctx, userID, req)
 }
 
+// attachmentsMayChange indica se il batch può aver cancellato allegati (push
+// diretto o cascata da cartelle cancellate in questa sync). Solo in quel caso
+// servono lock blob, cascata e rilascio: una sync di sole note non ne tocca.
+func (h *SyncHandler) attachmentsMayChange(req *models.SyncRequest) bool {
+	return h.AttachmentsEnabled && (len(req.Attachments) > 0 || len(req.Folders) > 0)
+}
+
 // processLocked è il corpo della sync. DEVE essere chiamata con il lock
 // per-utente già acquisito (Sync lo acquisisce in admitSync, process per i
 // chiamanti diretti): serializza le richieste dello stesso utente senza
@@ -949,7 +956,7 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 	}
 
 	var released []string
-	if h.AttachmentsEnabled {
+	if h.attachmentsMayChange(req) {
 		if _, err := attachmentsTx.CascadeFromDeletedFolders(ctx, userID, now); err != nil {
 			log.Printf("sync: errore cascata allegati: %v", err)
 			return failure(http.StatusInternalServerError, "errore cancellazione allegati della cartella")
