@@ -74,6 +74,7 @@ type config struct {
 	// connessione arriva da un proxy in TrustedProxies. Vuoto = nessuno.
 	TrustedClientIPHeader string
 	SyncMaxBody           int64
+	SyncMemoryBudget      int64
 	AccountCacheTTL       time.Duration
 
 	TursoURL      string
@@ -132,6 +133,7 @@ func loadConfig() (config, error) {
 		BlobDir:              filepath.Join(filepath.Dir(getEnv("DB_PATH", "data/app.db")), "blobs"),
 		AttachmentMaxBytes:   defaultAttachmentMaxBytes,
 		AttachmentChunkBytes: defaultAttachmentChunkBytes,
+		SyncMemoryBudget:     handlers.DefaultSyncMemoryBudgetBytes,
 		AccountCacheTTL:      5 * time.Second,
 	}
 
@@ -194,6 +196,13 @@ func loadConfig() (config, error) {
 			c.SyncMaxBody = n
 		} else {
 			log.Printf("SYNC_MAX_BODY_BYTES non valido (%q), uso il default", raw)
+		}
+	}
+	if raw := os.Getenv("SYNC_MEMORY_BUDGET_BYTES"); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			c.SyncMemoryBudget = n
+		} else {
+			log.Printf("SYNC_MEMORY_BUDGET_BYTES non valido (%q), uso il default", raw)
 		}
 	}
 	if raw := os.Getenv("ACCOUNT_CACHE_TTL"); raw != "" {
@@ -310,6 +319,7 @@ func buildRouterWithStore(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, admi
 	if cfg.SyncMaxBody > 0 {
 		syncHandler.MaxBodyBytes = cfg.SyncMaxBody
 	}
+	syncHandler.SetSyncMemoryBudget(cfg.SyncMemoryBudget)
 	// Burst relativamente alto (60) per non penalizzare un primo sync o un
 	// resume con molte richieste ravvicinate; il refill continuo (2 req/s)
 	// riporta rapidamente il client sotto il limite. Il toggle globale e le

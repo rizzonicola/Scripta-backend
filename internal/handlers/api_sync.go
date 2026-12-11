@@ -35,14 +35,28 @@ const defaultMaxSyncBodyBytes = 64 << 20 // 64 MiB
 // esplicito impedisce che un client bacato usi la sync come archivio.
 const maxOrderingBytes = 1 << 20 // 1 MiB
 
-// defaultMaxConcurrentSyncs limita quante richieste di sync possono essere
-// lette/decodificate contemporaneamente. Il limite per-utente (burst 60) e
-// quello per-body (64 MiB) non limitano la SOMMA dei body in volo: senza
-// questo semaforo N richieste concorrenti trattengono N copie JSON grezze più
-// i DTO. Le scritture sono serializzate dal lock di scrittura SQLite (lo stamp
-// è allocato dentro la transazione), quindi 2 slot bastano a sovrapporre una
-// decodifica a una transazione senza amplificare la RAM.
-const defaultMaxConcurrentSyncs = 2
+// DefaultSyncMemoryBudgetBytes limita la RAM complessiva dei body di sync in
+// lettura/decodifica. Il vecchio semaforo a 2 slot veniva occupato durante
+// l'invio del client (lento su rete mobile) e non distingueva una sync da
+// pochi KB da una da 64 MiB: con un budget pesato in byte le sync piccole
+// procedono in parallelo e i body grandi si serializzano da soli.
+const DefaultSyncMemoryBudgetBytes int64 = 192 << 20 // 192 MiB
+
+// syncMemFactor stima la RAM per byte di body: body grezzo + DTO decodificati
+// (dopo SCR-05 il decoder non tiene più copie RawMessage intermedie).
+const syncMemFactor int64 = 2
+
+// syncBudgetWait è l'attesa massima del budget di memoria prima del 503
+// retryable: meglio un retry esplicito che una connessione appesa.
+var syncBudgetWait = 15 * time.Second
+
+// Il body di una sync viene chiuso se il client non invia byte per
+// syncBodyIdleTimeout, con un tetto assoluto per richiesta: un client lento
+// ma continuo non è penalizzato, uno fermo libera subito budget e gate.
+var (
+	syncBodyIdleTimeout = 30 * time.Second
+	syncBodyMaxDuration = 5 * time.Minute
+)
 
 // maxBeginTxRetries e beginTxBackoff regolano il retry di BeginTx quando il
 // database segnala una contesa transitoria (SQLITE_BUSY / "database is
@@ -106,10 +120,10 @@ type SyncHandler struct {
 	// transazione.
 	userLocks userLockSet
 
-	// syncSlots limita le richieste che possono trattenere in RAM un body
-	// decodificato (vedi defaultMaxConcurrentSyncs). Nil = nessun limite
-	// (solo per test/istanze costruite a mano).
-	syncSlots chan struct{}
+	// syncBudget limita la somma dei pesi dei body in volo (vedi
+	// DefaultSyncMemoryBudgetBytes). Nil = nessun limite (solo per
+	// test/istanze costruite a mano).
+	syncBudget *byteBudget
 
 	// clock è un gancio per i test (orologio finto). Nil = time.Now.
 	clock func() time.Time
@@ -176,44 +190,73 @@ func (s *userLockSet) dropRef(key string, e *userLockEntry) {
 }
 
 // syncAdmission è il permesso di trattare un body di sync: gate per-utente
-// (cap 1) più uno slot del semaforo globale di memoria. Release è idempotente
-// e va chiamata PRIMA di scrivere la risposta, così un client lento non
+// (cap 1) più il peso nel budget globale di memoria. Release è idempotente e
+// va chiamata PRIMA di scrivere la risposta, così un client lento non
 // trattiene risorse.
 type syncAdmission struct {
-	h       *SyncHandler
-	release func()
-	memHeld bool
-	once    sync.Once
+	h        *SyncHandler
+	release  func()
+	memHeld  bool
+	memBytes int64
+	once     sync.Once
 }
 
 func (a *syncAdmission) Release() {
 	a.once.Do(func() {
 		if a.memHeld {
-			<-a.h.syncSlots
+			a.h.syncBudget.release(a.memBytes)
 		}
 		a.release()
 	})
 }
 
-func (h *SyncHandler) admitSync(ctx context.Context, userID string) (*syncAdmission, bool) {
+type admissionResult int
+
+const (
+	admissionGranted admissionResult = iota
+	admissionCanceled
+	admissionBusy
+)
+
+func (h *SyncHandler) admitSync(ctx context.Context, userID string, weight int64) (*syncAdmission, admissionResult) {
 	release, ok := h.userLocks.acquire(ctx, userID)
 	if !ok {
-		return nil, false
+		return nil, admissionCanceled
 	}
 	a := &syncAdmission{h: h, release: release}
-	if h.syncSlots == nil {
-		return a, true
+	if h.syncBudget == nil {
+		return a, admissionGranted
 	}
-	// Il gate per-utente è acquisito PRIMA dello slot globale: una seconda
-	// richiesta dello stesso utente aspetta senza occupare memoria.
-	select {
-	case h.syncSlots <- struct{}{}:
-		a.memHeld = true
-		return a, true
-	case <-ctx.Done():
+	// Il gate per-utente è acquisito PRIMA del budget: una seconda richiesta
+	// dello stesso utente aspetta senza occupare memoria.
+	bctx, cancel := context.WithTimeout(ctx, syncBudgetWait)
+	defer cancel()
+	if !h.syncBudget.acquire(bctx, weight) {
 		a.Release()
-		return nil, false
+		if ctx.Err() != nil {
+			return nil, admissionCanceled
+		}
+		return nil, admissionBusy
 	}
+	a.memHeld = true
+	a.memBytes = weight
+	return a, admissionGranted
+}
+
+// syncWeight stima la RAM necessaria per il body. Con ContentLength ignoto
+// (chunked) usa il caso peggiore MaxBodyBytes; il peso non supera mai il
+// budget, così un singolo body grande procede da solo invece di attendere
+// per sempre.
+func (h *SyncHandler) syncWeight(r *http.Request, maxBody int64) int64 {
+	size := r.ContentLength
+	if size < 0 || size > maxBody {
+		size = maxBody
+	}
+	weight := size * syncMemFactor
+	if h.syncBudget != nil && weight > h.syncBudget.capacity {
+		weight = h.syncBudget.capacity
+	}
+	return weight
 }
 
 // caps conserva il comportamento storico dei test e dei chiamanti che
@@ -232,7 +275,15 @@ func NewSyncHandler(sqlDB *sql.DB) *SyncHandler {
 		Notes:        db.NewNotesRepo(sqlDB),
 		Settings:     db.NewServerSettingsRepo(sqlDB),
 		MaxBodyBytes: defaultMaxSyncBodyBytes,
-		syncSlots:    make(chan struct{}, defaultMaxConcurrentSyncs),
+		syncBudget:   newByteBudget(DefaultSyncMemoryBudgetBytes),
+	}
+}
+
+// SetSyncMemoryBudget sostituisce il budget di memoria delle sync, in byte.
+// Valori <= 0 lasciano il default.
+func (h *SyncHandler) SetSyncMemoryBudget(bytes int64) {
+	if bytes > 0 {
+		h.syncBudget = newByteBudget(bytes)
 	}
 }
 
@@ -415,20 +466,27 @@ func (h *SyncHandler) Sync(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 
-	// Ammissione: una sola richiesta per utente (gate) e al massimo due body
-	// decodificati in RAM nell'intero processo (semaforo globale). Il gate
-	// per-utente impedisce a un singolo tenant di occupare entrambi gli slot
-	// con richieste concorrenti; il semaforo globale limita la memoria totale.
-	admission, ok := h.admitSync(ctx, userID)
-	if !ok {
-		return
-	}
-	defer admission.Release()
-
 	maxBody := h.MaxBodyBytes
 	if maxBody <= 0 {
 		maxBody = defaultMaxSyncBodyBytes
 	}
+
+	// Ammissione: una sola richiesta per utente (gate) e un budget globale
+	// pesato in byte. Il gate impedisce a un tenant di occupare tutto il
+	// budget con richieste concorrenti; il peso fa sì che una sync piccola
+	// non aspetti dietro un body grande di un altro utente.
+	admission, admissionState := h.admitSync(ctx, userID, h.syncWeight(r, maxBody))
+	switch admissionState {
+	case admissionBusy:
+		w.Header().Set("Retry-After", "1")
+		httpx.WriteError(w, http.StatusServiceUnavailable, "database temporaneamente occupato, riprovare")
+		return
+	case admissionCanceled:
+		return
+	}
+	defer admission.Release()
+
+	r.Body = newIdleDeadlineBody(w, r.Body, syncBodyIdleTimeout, syncBodyMaxDuration)
 	req, ok := decodeSyncRequest(w, r, maxBody)
 	if !ok {
 		return
@@ -721,6 +779,44 @@ func writeSyncDecodeError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
 	}
 }
+
+// idleDeadlineBody chiude la lettura se il client smette di inviare byte.
+// Ogni Read riuscita sposta la deadline in avanti, fino al tetto assoluto
+// della richiesta: un client lento ma continuo non viene penalizzato.
+type idleDeadlineBody struct {
+	r        io.ReadCloser
+	set      func(time.Time) error
+	idle     time.Duration
+	deadline time.Time // tetto assoluto
+}
+
+func newIdleDeadlineBody(w http.ResponseWriter, r io.ReadCloser, idle, max time.Duration) *idleDeadlineBody {
+	return newIdleDeadlineBodyWithSet(http.NewResponseController(w).SetReadDeadline, r, idle, max)
+}
+
+func newIdleDeadlineBodyWithSet(set func(time.Time) error, r io.ReadCloser, idle, max time.Duration) *idleDeadlineBody {
+	b := &idleDeadlineBody{r: r, set: set, idle: idle, deadline: time.Now().Add(max)}
+	_ = b.set(b.nextDeadline())
+	return b
+}
+
+func (b *idleDeadlineBody) nextDeadline() time.Time {
+	d := time.Now().Add(b.idle)
+	if d.After(b.deadline) {
+		return b.deadline
+	}
+	return d
+}
+
+func (b *idleDeadlineBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if n > 0 {
+		_ = b.set(b.nextDeadline())
+	}
+	return n, err
+}
+
+func (b *idleDeadlineBody) Close() error { return b.r.Close() }
 
 // isJSONObject accetta solo un oggetto JSON non nullo: è la forma del blob di
 // posizionamento e impedisce di conservare valori arbitrari (stringhe, array).

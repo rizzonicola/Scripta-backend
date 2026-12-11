@@ -130,6 +130,7 @@ DB-independent liveness probe.
 | `ADMIN_USER` | **required** | Dashboard login username. |
 | `ADMIN_PASS` | **required** (≥ 12 chars) | Dashboard login password. |
 | `SYNC_MAX_BODY_BYTES` | `67108864` (64 MiB) | Maximum body size for `POST /api/v1/sync`. |
+| `SYNC_MEMORY_BUDGET_BYTES` | `201326592` (192 MiB) | Total in-flight memory budget for sync bodies. Requests are weighted by `Content-Length`; a request waits at most 15 s for budget, then gets `503` with `Retry-After: 1`. |
 | `ACCOUNT_CACHE_TTL` | `5s` | In-process TTL for account status and server settings. Writes through the repositories invalidate immediately; `0` disables the cache (one DB read per authenticated request). |
 | `TRUSTED_PROXIES` | *(empty)* | Comma-separated IPs/CIDRs of trusted reverse proxies. Forwarding headers are honored only from these peers. |
 | `TRUSTED_CLIENT_IP_HEADER` | `cf-connecting-ip` when proxies are set, else empty | Single forwarding header trusted from proxies: `cf-connecting-ip`, `x-forwarded-for`, or `none`. Any other value blocks startup. |
