@@ -728,6 +728,11 @@ func (h *SyncHandler) process(ctx context.Context, userID string, req *models.Sy
 	return h.processLocked(ctx, userID, req)
 }
 
+// blobLockTimeout limita l'attesa del lock blob da parte della sync: oltre,
+// il client riceve 503 (contratto) invece di restare appeso a un download.
+// Variabile per i test; in produzione resta 10 s.
+var blobLockTimeout = 10 * time.Second
+
 // attachmentsMayChange indica se il batch può aver cancellato allegati (push
 // diretto o cascata da cartelle cancellate in questa sync). Solo in quel caso
 // servono lock blob, cascata e rilascio: una sync di sole note non ne tocca.
@@ -742,10 +747,18 @@ func (h *SyncHandler) attachmentsMayChange(req *models.SyncRequest) bool {
 func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *models.SyncRequest) syncResult {
 	// Condivide il lock del filesystem con upload, cancellazione e manutenzione:
 	// evita che il rilascio post-commit rimuova uno SHA pubblicato in parallelo.
-	if h.AttachmentsEnabled && h.BlobStore != nil {
-		release, ok := h.BlobStore.LockUser(ctx, userID)
+	// Serve solo se il batch può aver creato tombstone di allegati: una sync di
+	// sole note non deve aspettare un download/upload lento dello stesso utente.
+	needsBlobLock := h.attachmentsMayChange(req) && h.BlobStore != nil
+	if needsBlobLock {
+		lctx, cancel := context.WithTimeout(ctx, blobLockTimeout)
+		release, ok := h.BlobStore.LockUser(lctx, userID)
+		cancel()
 		if !ok {
-			return syncResult{aborted: true}
+			if ctx.Err() != nil {
+				return syncResult{aborted: true}
+			}
+			return syncResult{status: http.StatusServiceUnavailable, message: "database temporaneamente occupato, riprovare", retryAfter: true}
 		}
 		defer release()
 	}
