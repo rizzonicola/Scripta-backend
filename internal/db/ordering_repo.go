@@ -24,7 +24,10 @@ func (r *OrderingRepo) Get(ctx context.Context, userID string) (int64, json.RawM
 	var version int64
 	var raw string
 	err := r.db.QueryRowContext(ctx,
-		`SELECT version, ordering_json FROM user_ordering WHERE user_id = ?`, userID,
+		// CAST a BLOB: il blob può arrivare a 1 MiB e go-libsql, per ogni
+		// colonna TEXT, tenta dieci parsing di data clonando il valore a ogni
+		// fallimento (SCR-15).
+		`SELECT version, CAST(ordering_json AS BLOB) FROM user_ordering WHERE user_id = ?`, userID,
 	).Scan(&version, &raw)
 	if err == sql.ErrNoRows {
 		return 0, json.RawMessage("{}"), nil

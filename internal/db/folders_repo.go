@@ -100,7 +100,9 @@ func (r *FoldersRepo) TombstoneSubtree(ctx context.Context, userID, rootID strin
 // nell'intervallo (since, upTo]. Vedi NotesRepo.ListSyncedBetween per la
 // motivazione (cursore basato solo sull'orologio del server).
 func (r *FoldersRepo) ListSyncedBetween(ctx context.Context, userID string, since, upTo int64, includeTombstones bool) ([]models.Folder, error) {
-	query := `SELECT id, user_id, name, parent_id, updated_at, synced_at, deleted_at
+	// CAST a BLOB come in NotesRepo.ListSyncedBetween: evita il time-sniffing
+	// di go-libsql sui valori TEXT (clona il valore a ogni formato fallito).
+	query := `SELECT id, user_id, CAST(name AS BLOB), parent_id, updated_at, synced_at, deleted_at
 		 FROM folders WHERE user_id = ? AND synced_at > ? AND synced_at <= ?`
 	if !includeTombstones {
 		query += ` AND deleted_at IS NULL`

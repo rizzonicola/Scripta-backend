@@ -79,7 +79,9 @@ func (r *AttachmentsRepo) TouchSynced(ctx context.Context, userID, id string, sy
 
 // ListSyncedBetween restituisce le righe aggiornate nell'intervallo server (since, upTo].
 func (r *AttachmentsRepo) ListSyncedBetween(ctx context.Context, userID string, since, upTo int64, includeTombstones bool) ([]models.Attachment, error) {
-	query := `SELECT id, user_id, name, folder_id, kind, mime, size_bytes, sha256, is_favorite, is_pinned, created_at, updated_at, synced_at, deleted_at
+	// CAST a BLOB per name (testo scelto dall'utente): vedi
+	// NotesRepo.ListSyncedBetween sul time-sniffing di go-libsql.
+	query := `SELECT id, user_id, CAST(name AS BLOB), folder_id, kind, mime, size_bytes, sha256, is_favorite, is_pinned, created_at, updated_at, synced_at, deleted_at
 		FROM attachments WHERE user_id = ? AND synced_at > ? AND synced_at <= ?`
 	if !includeTombstones {
 		query += ` AND deleted_at IS NULL`

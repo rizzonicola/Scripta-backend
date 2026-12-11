@@ -38,6 +38,11 @@ services:
       # Tetto del body di POST /api/v1/sync in byte (default 64 MiB). Senza
       # questa variabile il valore non è configurabile da compose.
       SYNC_MAX_BODY_BYTES: "${SYNC_MAX_BODY_BYTES:-}"
+      # Limite soft dell'heap Go (es. 640MiB). Va impostato all'80-90% del
+      # limite di memoria del container; senza `mem_limit` il default del
+      # runtime (nessun limite) lascia il container esposto all'OOM-kill.
+      # Esempio: mem_limit: 768m  +  GOMEMLIMIT=640MiB
+      GOMEMLIMIT: "${GOMEMLIMIT:-}"
       # --- Opzionali: modalità "embedded replica" verso Turso/libSQL server ---
       TURSO_SYNC_URL: "${TURSO_SYNC_URL:-}"
       TURSO_AUTH_TOKEN: "${TURSO_AUTH_TOKEN:-}"

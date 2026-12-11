@@ -118,6 +118,17 @@ Caddy, nginx) in front of it. The container runs as a non-root user and uses
 `/readyz` (database ping) as its healthcheck; `/healthz` remains a
 DB-independent liveness probe.
 
+### Memory
+
+`GOMEMLIMIT` is not set by the server: the right value depends on the
+container's memory limit. Set `mem_limit` in `docker-compose.yml` and
+`GOMEMLIMIT` to 80–90% of it (for example `mem_limit: 768m` and
+`GOMEMLIMIT=640MiB`). `SYNC_MEMORY_BUDGET_BYTES` already bounds the memory of
+in-flight sync bodies; `GOMEMLIMIT` makes the Go runtime collect earlier so the
+container is not OOM-killed by the rest of the heap. Measured (SCR-15): a
+60.5 MiB push adds ~68 MiB of heap (1.1× the body); a 195 MiB full resync adds
+~320 MiB of heap right after the response is built.
+
 ## Configuration
 
 | Variable | Default | Description |
@@ -131,6 +142,7 @@ DB-independent liveness probe.
 | `ADMIN_PASS` | **required** (≥ 12 chars) | Dashboard login password. |
 | `SYNC_MAX_BODY_BYTES` | `67108864` (64 MiB) | Maximum body size for `POST /api/v1/sync`. |
 | `SYNC_MEMORY_BUDGET_BYTES` | `201326592` (192 MiB) | Total in-flight memory budget for sync bodies. Requests are weighted by `Content-Length`; a request waits at most 15 s for budget, then gets `503` with `Retry-After: 1`. |
+| `GOMEMLIMIT` | *(unset)* | Soft heap limit read by the Go runtime. Set it to 80–90% of the container memory limit (e.g. `640MiB` with `mem_limit: 768m`); `SYNC_MEMORY_BUDGET_BYTES` bounds only the sync bodies, not the rest of the heap. |
 | `ACCOUNT_CACHE_TTL` | `5s` | In-process TTL for account status and server settings. Writes through the repositories invalidate immediately; `0` disables the cache (one DB read per authenticated request). |
 | `TRUSTED_PROXIES` | *(empty)* | Comma-separated IPs/CIDRs of trusted reverse proxies. Forwarding headers are honored only from these peers. |
 | `TRUSTED_CLIENT_IP_HEADER` | `cf-connecting-ip` when proxies are set, else empty | Single forwarding header trusted from proxies: `cf-connecting-ip`, `x-forwarded-for`, or `none`. Any other value blocks startup. |

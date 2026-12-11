@@ -148,7 +148,14 @@ func (r *NotesRepo) TombstoneSubtree(ctx context.Context, userID, rootID string,
 // cursore restituito al client sicuro: tutto ciò che ha synced_at <= upTo è
 // già committato e incluso.
 func (r *NotesRepo) ListSyncedBetween(ctx context.Context, userID string, since, upTo int64, includeTombstones bool) ([]models.Note, error) {
-	query := `SELECT id, user_id, title, content, folder_id, is_favorite, is_pinned, order_index, created_at, updated_at, synced_at, deleted_at
+	// CAST a BLOB: go-libsql tenta di interpretare OGNI valore TEXT con dieci
+	// formati di data e, a ogni tentativo fallito, clona il valore (fino a
+	// 5 KB per nota) dentro time.ParseError. Misurato: ~20x la dimensione
+	// del contenuto in allocazioni e, se il testo è una data, il valore
+	// tornava trasformato in RFC3339 (es. "2026-12-11" -> "2026-12-11T00:00:00Z").
+	// Da BLOB il driver restituisce i byte senza sniffing: database/sql li
+	// converte in string senza modifiche.
+	query := `SELECT id, user_id, CAST(title AS BLOB), CAST(content AS BLOB), folder_id, is_favorite, is_pinned, order_index, created_at, updated_at, synced_at, deleted_at
 		 FROM notes WHERE user_id = ? AND synced_at > ? AND synced_at <= ?`
 	if !includeTombstones {
 		query += ` AND deleted_at IS NULL`
