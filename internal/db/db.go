@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -490,12 +491,13 @@ const (
 		PRIMARY KEY (user_id, id)
 	)`
 
-	createFoldersParentIndex    = `CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(user_id, parent_id)`
-	createFoldersDeletedAtIndex = `CREATE INDEX IF NOT EXISTS idx_folders_deleted_at ON folders(deleted_at) WHERE deleted_at IS NOT NULL`
-	createFoldersSyncedIndex    = `CREATE INDEX IF NOT EXISTS idx_folders_synced ON folders(user_id, synced_at)`
-	createNotesFolderIndex      = `CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(user_id, folder_id)`
-	createNotesDeletedAtIndex   = `CREATE INDEX IF NOT EXISTS idx_notes_deleted_at ON notes(deleted_at) WHERE deleted_at IS NOT NULL`
-	createNotesSyncedIndex      = `CREATE INDEX IF NOT EXISTS idx_notes_synced ON notes(user_id, synced_at)`
+	createFoldersParentIndex     = `CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(user_id, parent_id)`
+	createFoldersDeletedAtIndex  = `CREATE INDEX IF NOT EXISTS idx_folders_deleted_at ON folders(deleted_at) WHERE deleted_at IS NOT NULL`
+	createFoldersSyncedIndex     = `CREATE INDEX IF NOT EXISTS idx_folders_synced ON folders(user_id, synced_at, id)`
+	createNotesFolderIndex       = `CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(user_id, folder_id)`
+	createNotesDeletedAtIndex    = `CREATE INDEX IF NOT EXISTS idx_notes_deleted_at ON notes(deleted_at) WHERE deleted_at IS NOT NULL`
+	createNotesSyncedIndex       = `CREATE INDEX IF NOT EXISTS idx_notes_synced ON notes(user_id, synced_at, id)`
+	createAttachmentsSyncedIndex = `CREATE INDEX IF NOT EXISTS idx_attachments_synced ON attachments(user_id, synced_at, id)`
 )
 
 var migrationStatements = []string{
@@ -615,7 +617,7 @@ var migrationStatements = []string{
 		PRIMARY KEY (user_id, id)
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_attachments_folder ON attachments(user_id, folder_id)`,
-	`CREATE INDEX IF NOT EXISTS idx_attachments_synced ON attachments(user_id, synced_at)`,
+	createAttachmentsSyncedIndex,
 	`CREATE INDEX IF NOT EXISTS idx_attachments_sha ON attachments(user_id, sha256)`,
 	`CREATE INDEX IF NOT EXISTS idx_attachments_deleted_at ON attachments(deleted_at) WHERE deleted_at IS NOT NULL`,
 	`CREATE TABLE IF NOT EXISTS blobs (
@@ -746,6 +748,13 @@ func migrate(conn *sql.DB) error {
 	}
 	if err := dropRedundantIndexes(conn); err != nil {
 		return fmt.Errorf("rimozione indici ridondanti: %w", err)
+	}
+	// Gli indici di pull includono id come terza colonna: senza, SQLite deve
+	// ordinare con un TEMP B-TREE la riga intera per ogni gruppo con lo
+	// stesso synced_at (un intero batch di push). CREATE INDEX IF NOT EXISTS
+	// non aggiorna un indice già presente, quindi va ricreato una volta.
+	if err := ensureSyncIndexes(conn); err != nil {
+		return fmt.Errorf("migrazione indici di pull: %w", err)
 	}
 	return nil
 }
@@ -1089,6 +1098,79 @@ func dropRedundantIndexes(conn *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// syncIndexes elenca gli indici di pull che devono coprire anche id, per
+// evitare il sort delle righe (contenuto compreso) a parità di synced_at.
+var syncIndexes = []struct {
+	name    string
+	columns []string
+	ddl     string
+}{
+	{"idx_folders_synced", []string{"user_id", "synced_at", "id"}, createFoldersSyncedIndex},
+	{"idx_notes_synced", []string{"user_id", "synced_at", "id"}, createNotesSyncedIndex},
+	{"idx_attachments_synced", []string{"user_id", "synced_at", "id"}, createAttachmentsSyncedIndex},
+}
+
+// ensureSyncIndexes porta gli indici di pull alla forma corrente. È
+// idempotente: sui DB nuovi non fa nulla.
+func ensureSyncIndexes(conn *sql.DB) error {
+	for _, idx := range syncIndexes {
+		if err := ensureIndexColumns(conn, idx.name, idx.columns, idx.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureIndexColumns verifica le colonne di un indice con PRAGMA index_info e,
+// se non corrispondono, lo ricrea con createDDL in un'unica transazione: o
+// resta il vecchio indice o c'è il nuovo, mai nessuno dei due. Il costo (build
+// dell'indice) si paga una sola volta, all'avvio dopo l'aggiornamento.
+func ensureIndexColumns(conn *sql.DB, name string, want []string, createDDL string) error {
+	have, err := indexColumns(conn, name)
+	if err != nil {
+		return err
+	}
+	if slices.Equal(have, want) {
+		return nil
+	}
+	tx, err := conn.Begin()
+	if err != nil {
+		return fmt.Errorf("ricrea indice %s: %w", name, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DROP INDEX IF EXISTS ` + name); err != nil {
+		return fmt.Errorf("drop index %s: %w", name, err)
+	}
+	if _, err := tx.Exec(createDDL); err != nil {
+		return fmt.Errorf("create index %s: %w", name, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit indice %s: %w", name, err)
+	}
+	log.Printf("migrazione: indice %s ricreato su %v", name, want)
+	return nil
+}
+
+// indexColumns restituisce le colonne di un indice nell'ordine dell'indice;
+// vuoto se l'indice non esiste.
+func indexColumns(conn *sql.DB, name string) ([]string, error) {
+	rows, err := conn.Query(`PRAGMA index_info(` + name + `)`)
+	if err != nil {
+		return nil, fmt.Errorf("pragma index_info(%s): %w", name, err)
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var seqno, cid int
+		var col sql.NullString
+		if err := rows.Scan(&seqno, &cid, &col); err != nil {
+			return nil, fmt.Errorf("scan index_info(%s): %w", name, err)
+		}
+		cols = append(cols, col.String)
+	}
+	return cols, rows.Err()
 }
 
 // addUserSecurityColumns aggiunge blocked_at e rate_limit_exempt alla tabella

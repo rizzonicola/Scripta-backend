@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,10 +86,13 @@ func benchmarkFullResync(b *testing.B, noteCount int) {
 	}
 	h := NewSyncHandler(sqlDB)
 	base := time.Now().Add(-time.Hour).UnixMilli()
+	// 5 KB per nota: un contenuto da 30 byte non fa emergere il costo del
+	// TEMP B-TREE che ordina la riga intera (vedi SCR-07).
+	content := strings.Repeat("contenuto della nota ", 250)
 	seed := &models.SyncRequest{Notes: make([]models.NoteDTO, noteCount)}
 	for i := range seed.Notes {
 		ts := base + int64(i)
-		seed.Notes[i] = models.NoteDTO{ID: fmt.Sprintf("full-%d", i), Title: "titolo", Content: "contenuto sintetico da benchmark", CreatedAt: ts, UpdatedAt: ts}
+		seed.Notes[i] = models.NoteDTO{ID: fmt.Sprintf("full-%d", i), Title: "titolo", Content: content, CreatedAt: ts, UpdatedAt: ts}
 	}
 	if result := h.process(context.Background(), user.ID, seed); result.resp == nil {
 		b.Fatalf("seed full resync fallito: status=%d message=%q", result.status, result.message)
