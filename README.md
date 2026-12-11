@@ -468,10 +468,14 @@ return `200` with server metadata and never query the database:
 
 `GET /readyz` is the readiness endpoint. It runs a `PingContext` against the
 database with a 2-second timeout and returns `200 {"status":"ready"}` or a
-generic `503` without leaking database details. Docker and Compose use
-`/readyz` for their healthcheck. In embedded-replica mode the ping verifies the
-local libSQL database only; it does not guarantee that the remote primary is
-reachable or synchronized.
+generic `503` without leaking database details. If the timeout expires while
+the single connection is in use by a long transaction, it returns
+`200 {"status":"ready","busy":true}`: the process is alive and merely busy, so
+Docker/orchestrators must not restart it. Docker and Compose use `/readyz` for
+their healthcheck (`start-period` 120 s, to survive the first full `VACUUM` on
+a large database); raise it further for multi-GB databases. In embedded-replica
+mode the ping verifies the local libSQL database only; it does not guarantee
+that the remote primary is reachable or synchronized.
 
 ## Admin dashboard
 

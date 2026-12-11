@@ -253,11 +253,23 @@ func newHealthHandler(caps models.Caps) http.HandlerFunc {
 
 // readyHandler verifica una dipendenza critica con timeout limitato. Non
 // restituisce dettagli DB/replica al chiamante: liveness resta indipendente.
+//
+// Il pool ha una sola connessione: se una transazione lunga la occupa, il
+// ping scade pur essendo il processo sano. Un timeout con almeno una
+// connessione in uso significa "occupato", non "guasto": rispondere 503
+// farebbe marcare unhealthy il container e un orchestratore lo riavvierebbe
+// a catena (SCR-18). Un errore diverso (DB chiuso, file illeggibile) resta 503.
 func readyHandler(sqlDB *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := sqlDB.PingContext(ctx); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && sqlDB.Stats().InUse > 0 {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("{\"status\":\"ready\",\"busy\":true}\n"))
+				return
+			}
 			httpx.WriteError(w, http.StatusServiceUnavailable, "servizio non pronto")
 			return
 		}

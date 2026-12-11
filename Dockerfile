@@ -74,7 +74,7 @@ ENV TURSO_SYNC_INTERVAL=""
 
 EXPOSE 8080
 
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=3s --start-period=120s --retries=3 \
   CMD wget -qO- "http://127.0.0.1:${PORT:-8080}/readyz" || exit 1
 
 ENTRYPOINT ["/app/notes-server"]

@@ -913,3 +913,26 @@ func TestReadyzChecksDatabaseAndHealthzRemainsLiveness(t *testing.T) {
 		t.Fatalf("healthz deve restare liveness indipendente dal DB: %d", code)
 	}
 }
+
+// TestReadyzBusyWhenConnectionInUse: con il pool a una connessione, una
+// transazione lunga fa scadere il ping; il processo è occupato, non guasto,
+// e deve restare ready (altrimenti l'orchestratore lo riavvia, SCR-18).
+func TestReadyzBusyWhenConnectionInUse(t *testing.T) {
+	sqlDB, err := db.Open(filepath.Join(t.TempDir(), "ready-busy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+
+	tx, err := sqlDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	rec := httptest.NewRecorder()
+	readyHandler(sqlDB)(rec, httptest.NewRequest("GET", "/readyz", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"busy":true`) {
+		t.Fatalf("readyz con connessione occupata: %d %s", rec.Code, rec.Body.String())
+	}
+}
