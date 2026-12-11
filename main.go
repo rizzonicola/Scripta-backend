@@ -307,6 +307,14 @@ func buildRouter(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions
 }
 
 func buildRouterWithStore(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions *auth.AdminSessionManager, store *blobs.Store) (http.Handler, error) {
+	handler, _, err := buildRouterWithAdminHandler(cfg, sqlDB, tm, adminSessions, store)
+	return handler, err
+}
+
+// buildRouterWithAdminHandler è buildRouterWithStore più il riferimento
+// all'AdminHandler: main deve poter attendere le pulizie file avviate da
+// DeleteUser prima di uscire.
+func buildRouterWithAdminHandler(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions *auth.AdminSessionManager, store *blobs.Store) (http.Handler, *handlers.AdminHandler, error) {
 	usersRepo := db.NewUsersRepo(sqlDB)
 	usersRepo.SetAccountCacheTTL(cfg.AccountCacheTTL)
 	notesRepo := db.NewNotesRepo(sqlDB)
@@ -316,11 +324,13 @@ func buildRouterWithStore(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, admi
 
 	adminHandler, err := handlers.NewAdminHandler(usersRepo, tm, refreshTokensRepo, adminSessions, serverSettingsRepo, cfg.AdminUser, cfg.AdminPass, templatesFS)
 	if err != nil {
-		return nil, fmt.Errorf("caricamento template admin: %w", err)
+		return nil, nil, fmt.Errorf("caricamento template admin: %w", err)
 	}
 	adminHandler.OnUserDeleted = func(userID string) {
 		if store != nil {
-			if err := store.RemoveUser(userID); err != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), userFileCleanupTimeout)
+			defer cancel()
+			if err := store.RemoveUser(ctx, userID); err != nil {
 				log.Printf("admin: rimozione allegati utente %s fallita (%T)", shortMaintenanceID(userID), err)
 			}
 		}
@@ -370,7 +380,7 @@ func buildRouterWithStore(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, admi
 	// linea di difesa; questa è la seconda.
 	ips, err := middleware.NewClientIPResolver(cfg.TrustedProxies, cfg.TrustedClientIPHeader)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Bucket separati: saturare il login pubblico non deve bloccare la
 	// dashboard admin (e viceversa), soprattutto dietro NAT condivisi.
@@ -433,7 +443,7 @@ func buildRouterWithStore(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, admi
 
 	// Timing è il più esterno: misura l'intera richiesta (comprese Gzip e
 	// SecurityHeaders) e vede il primo WriteHeader così come lo vede il client.
-	return middleware.RequestID(middleware.Timing(middleware.SecurityHeaders(middleware.Gzip(mux)))), nil
+	return middleware.RequestID(middleware.Timing(middleware.SecurityHeaders(middleware.Gzip(mux)))), adminHandler, nil
 }
 
 func main() {
@@ -476,10 +486,14 @@ func main() {
 	defer stopRevocationReload()
 
 	blobStore := newBlobStore(cfg)
-	handler, err := buildRouterWithStore(cfg, sqlDB, tokenManager, adminSessions, blobStore)
+	handler, adminHandler, err := buildRouterWithAdminHandler(cfg, sqlDB, tokenManager, adminSessions, blobStore)
 	if err != nil {
 		log.Fatalf("errore inizializzazione server: %v", err)
 	}
+	// Le pulizie file partono fuori dalla richiesta admin ma vanno attese
+	// prima di uscire; i defer LIFO fanno sì che questo avvenga dopo lo
+	// shutdown HTTP e prima della chiusura del DB.
+	defer adminHandler.WaitUserCleanups()
 
 	isLocalDB := cfg.TursoURL == ""
 	stopMaintenance := startTombstonePurgeLoop(rootCtx, tokenManager, db.NewNotesRepo(sqlDB), db.NewFoldersRepo(sqlDB), db.NewRefreshTokensRepo(sqlDB), sqlDB, isLocalDB)
@@ -730,6 +744,10 @@ func startTombstonePurgeLoop(ctx context.Context, tm *auth.TokenManager, notesRe
 const (
 	attachmentsMaintenanceInterval = time.Hour
 	attachmentsOrphanGrace         = 24 * time.Hour
+	// userFileCleanupTimeout limita l'attesa del lock utente e la rimozione
+	// dei file dopo la cancellazione account: la riga utente è già sparita,
+	// se i file restano vengono recuperati dalla manutenzione allegati.
+	userFileCleanupTimeout = 10 * time.Minute
 )
 
 // runAttachmentsMaintenance esegue un passaggio testabile con un orologio fornito dal chiamante.

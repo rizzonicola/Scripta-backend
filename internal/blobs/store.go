@@ -403,8 +403,8 @@ func (s *Store) Remove(userID, sha string) error {
 }
 
 // RemoveUser elimina esclusivamente la directory di un utente validato.
-func (s *Store) RemoveUser(userID string) error {
-	release, ok := s.LockUser(context.Background(), userID)
+func (s *Store) RemoveUser(ctx context.Context, userID string) error {
+	release, ok := s.LockUser(ctx, userID)
 	if !ok {
 		return os.ErrInvalid
 	}

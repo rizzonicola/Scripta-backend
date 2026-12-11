@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -34,6 +35,30 @@ type AdminHandler struct {
 	adminPass string
 
 	tmpl *template.Template
+
+	// userCleanups conta le pulizie file avviate da DeleteUser: la richiesta
+	// non le attende (i file possono essere molti), ma lo shutdown del server
+	// sì, per non chiudere il processo mentre una goroutine sta ancora
+	// lavorando su disco.
+	userCleanups sync.WaitGroup
+}
+
+// cleanupUserFiles esegue OnUserDeleted fuori dalla richiesta HTTP. L'ordine
+// resta DB prima, file dopo: la riga utente è già stata cancellata e le
+// revoche sono già persistite, quindi i file rimasti orfani non danno
+// accesso a nulla e vengono recuperati dalla manutenzione allegati.
+func (h *AdminHandler) cleanupUserFiles(userID string) {
+	h.userCleanups.Add(1)
+	go func() {
+		defer h.userCleanups.Done()
+		h.OnUserDeleted(userID)
+	}()
+}
+
+// WaitUserCleanups attende le rimozioni file in corso; va chiamata allo
+// shutdown, dopo che il server HTTP ha smesso di servire richieste.
+func (h *AdminHandler) WaitUserCleanups() {
+	h.userCleanups.Wait()
 }
 
 // adminSessionCookiePath limita il cookie alle sole rotte /admin*: non ha
@@ -747,7 +772,7 @@ func (h *AdminHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.OnUserDeleted != nil {
-		h.OnUserDeleted(userID)
+		h.cleanupUserFiles(userID)
 	}
 
 	redirectAdminFlash(w, r, "user_deleted")

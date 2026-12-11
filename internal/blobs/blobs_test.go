@@ -123,10 +123,10 @@ func TestStoreLifecycleAndTraversal(t *testing.T) {
 	if err := store.Remove("utente_1", sha); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RemoveUser("utente_1"); err != nil {
+	if err := store.RemoveUser(context.Background(), "utente_1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RemoveUser("../escape"); err == nil {
+	if err := store.RemoveUser(context.Background(), "../escape"); err == nil {
 		t.Fatal("RemoveUser ha accettato path traversal")
 	}
 	if _, err := store.PartPath("../escape"); err == nil {
