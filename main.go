@@ -74,6 +74,7 @@ type config struct {
 	// connessione arriva da un proxy in TrustedProxies. Vuoto = nessuno.
 	TrustedClientIPHeader string
 	SyncMaxBody           int64
+	AccountCacheTTL       time.Duration
 
 	TursoURL      string
 	TursoToken    string
@@ -131,6 +132,7 @@ func loadConfig() (config, error) {
 		BlobDir:              filepath.Join(filepath.Dir(getEnv("DB_PATH", "data/app.db")), "blobs"),
 		AttachmentMaxBytes:   defaultAttachmentMaxBytes,
 		AttachmentChunkBytes: defaultAttachmentChunkBytes,
+		AccountCacheTTL:      5 * time.Second,
 	}
 
 	// Header di inoltro: scelta esplicita. Per compatibilità con le
@@ -192,6 +194,13 @@ func loadConfig() (config, error) {
 			c.SyncMaxBody = n
 		} else {
 			log.Printf("SYNC_MAX_BODY_BYTES non valido (%q), uso il default", raw)
+		}
+	}
+	if raw := os.Getenv("ACCOUNT_CACHE_TTL"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+			c.AccountCacheTTL = d
+		} else {
+			log.Printf("ACCOUNT_CACHE_TTL non valido (%q), uso il default (%s)", raw, c.AccountCacheTTL)
 		}
 	}
 	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("ATTACHMENTS_ENABLED"))); raw == "0" || raw == "false" || raw == "no" || raw == "off" {
@@ -278,6 +287,7 @@ func buildRouter(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions
 
 func buildRouterWithStore(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions *auth.AdminSessionManager, store *blobs.Store) (http.Handler, error) {
 	usersRepo := db.NewUsersRepo(sqlDB)
+	usersRepo.SetAccountCacheTTL(cfg.AccountCacheTTL)
 	notesRepo := db.NewNotesRepo(sqlDB)
 	settingsRepo := db.NewSettingsRepo(sqlDB)
 	serverSettingsRepo := db.NewServerSettingsRepo(sqlDB)
@@ -296,6 +306,7 @@ func buildRouterWithStore(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, admi
 	}
 	authHandler := handlers.NewAuthHandler(usersRepo, tm, refreshTokensRepo, cfg.RefreshTTL)
 	syncHandler := handlers.NewSyncHandler(sqlDB)
+	syncHandler.Settings = serverSettingsRepo // condivide la cache delle impostazioni
 	if cfg.SyncMaxBody > 0 {
 		syncHandler.MaxBodyBytes = cfg.SyncMaxBody
 	}

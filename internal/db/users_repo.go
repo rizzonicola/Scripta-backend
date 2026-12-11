@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,16 +14,57 @@ import (
 	"notes-server/internal/models"
 )
 
+// defaultAccountCacheTTL è la finestra della cache in-process dello stato
+// account: le scritture dello stesso processo invalidano subito, il TTL copre
+// solo modifiche fatte da un'altra istanza sullo stesso database.
+const defaultAccountCacheTTL = 5 * time.Second
+
+// accountCacheGeneration è globale: una scrittura su users (anche da un'altra
+// istanza di UsersRepo) invalida le entry di tutte le cache del processo.
+var accountCacheGeneration atomic.Uint64
+
+type accountEntry struct {
+	status AccountStatus
+	at     time.Time
+	gen    uint64
+}
+
+// accountStatusCache evita una query su users per ogni richiesta autenticata
+// (pool a una connessione, vedi SCR-01). Non memorizza "non trovato".
+type accountStatusCache struct {
+	mu  sync.RWMutex
+	ttl time.Duration
+	m   map[string]accountEntry
+}
+
 // ErrUsernameTaken: esiste già un utente con lo stesso username (confronto
 // case-sensitive: "Mario" e "mario" sono account distinti).
 var ErrUsernameTaken = errors.New("username già in uso")
 
 type UsersRepo struct {
-	db *sql.DB
+	db   *sql.DB
+	acct *accountStatusCache
 }
 
 func NewUsersRepo(db *sql.DB) *UsersRepo {
-	return &UsersRepo{db: db}
+	return &UsersRepo{
+		db:   db,
+		acct: &accountStatusCache{ttl: defaultAccountCacheTTL, m: make(map[string]accountEntry)},
+	}
+}
+
+// SetAccountCacheTTL imposta la durata della cache (0 = disattivata).
+func (r *UsersRepo) SetAccountCacheTTL(ttl time.Duration) {
+	r.acct.mu.Lock()
+	r.acct.ttl = ttl
+	r.acct.m = make(map[string]accountEntry)
+	r.acct.mu.Unlock()
+}
+
+// InvalidateAll svuota la cache dopo scritture che non passano dal repository
+// (es. SQL grezzo nei test o in manutenzione).
+func (r *UsersRepo) InvalidateAll() {
+	accountCacheGeneration.Add(1)
 }
 
 // Create inserisce un nuovo utente con la password già cifrata (bcrypt hash).
@@ -164,6 +207,19 @@ type AccountStatus struct {
 // GetAccountStatus legge lo stato di sicurezza dell'utente. found=false
 // significa che l'account è stato eliminato.
 func (r *UsersRepo) GetAccountStatus(ctx context.Context, id string) (status AccountStatus, found bool, err error) {
+	r.acct.mu.RLock()
+	ttl := r.acct.ttl
+	if ttl > 0 {
+		if e, ok := r.acct.m[id]; ok && time.Since(e.at) < ttl && e.gen == accountCacheGeneration.Load() {
+			r.acct.mu.RUnlock()
+			return e.status, true, nil
+		}
+	}
+	r.acct.mu.RUnlock()
+
+	// La generazione è letta PRIMA della query: se una scrittura avviene nel
+	// frattempo, il risultato non viene memorizzato (niente valori vecchi).
+	gen := accountCacheGeneration.Load()
 	var blockedAt sql.NullInt64
 	var exempt int
 	var passwordVersion int64
@@ -177,18 +233,28 @@ func (r *UsersRepo) GetAccountStatus(ctx context.Context, id string) (status Acc
 	if err != nil {
 		return AccountStatus{}, false, err
 	}
-	return AccountStatus{
+	status = AccountStatus{
 		Blocked:           blockedAt.Valid,
 		RateLimitExempt:   exempt != 0,
 		StorageQuotaBytes: quota,
 		PasswordVersion:   passwordVersion,
-	}, true, nil
+	}
+	if ttl > 0 && gen == accountCacheGeneration.Load() {
+		r.acct.mu.Lock()
+		if len(r.acct.m) >= 10000 {
+			r.acct.m = make(map[string]accountEntry)
+		}
+		r.acct.m[id] = accountEntry{status: status, at: time.Now(), gen: gen}
+		r.acct.mu.Unlock()
+	}
+	return status, true, nil
 }
 
 // SetBlocked blocca o sblocca un account. Il timestamp di blocco viene
 // conservato solo come informazione operativa: il middleware controlla la
 // sola presenza (blocked_at IS NOT NULL).
 func (r *UsersRepo) SetBlocked(ctx context.Context, userID string, blocked bool) error {
+	defer r.InvalidateAll()
 	var res sql.Result
 	var err error
 	if blocked {
@@ -213,6 +279,7 @@ func (r *UsersRepo) SetBlocked(ctx context.Context, userID string, blocked bool)
 
 // SetRateLimitExempt attiva/disattiva l'esenzione dal rate limit per-utente.
 func (r *UsersRepo) SetRateLimitExempt(ctx context.Context, userID string, exempt bool) error {
+	defer r.InvalidateAll()
 	value := 0
 	if exempt {
 		value = 1
@@ -235,6 +302,7 @@ func (r *UsersRepo) SetRateLimitExempt(ctx context.Context, userID string, exemp
 // SetStorageQuota imposta il tetto di spazio dell'account in byte.
 // 0 = illimitato (restano i limiti fisici del server).
 func (r *UsersRepo) SetStorageQuota(ctx context.Context, userID string, bytes int64) error {
+	defer r.InvalidateAll()
 	res, err := r.db.ExecContext(ctx,
 		`UPDATE users SET storage_quota_bytes = ? WHERE id = ?`, bytes, userID)
 	if err != nil {
@@ -273,6 +341,7 @@ func scanUserRow(row interface {
 // su ogni connessione). I file blob sono esterni al DB: il livello HTTP
 // esegue separatamente Store.RemoveUser dopo il successo di questa DELETE.
 func (r *UsersRepo) Delete(ctx context.Context, userID string) error {
+	defer r.InvalidateAll()
 	res, err := r.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, userID)
 	if err != nil {
 		return err
@@ -292,6 +361,7 @@ func (r *UsersRepo) Delete(ctx context.Context, userID string) error {
 // password_version viene incrementata nella stessa UPDATE: è l'epoch che
 // invalida i token emessi da un login che aveva letto l'hash precedente.
 func (r *UsersRepo) UpdatePassword(ctx context.Context, userID, newPasswordHash string) error {
+	defer r.InvalidateAll()
 	res, err := r.db.ExecContext(ctx,
 		`UPDATE users SET password_hash = ?, password_version = password_version + 1 WHERE id = ?`,
 		newPasswordHash, userID)
