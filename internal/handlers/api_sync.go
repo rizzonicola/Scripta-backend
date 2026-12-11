@@ -518,99 +518,208 @@ func (h *SyncHandler) ResetOrdering(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]int64{"version": version})
 }
 
-// decodeSyncRequest legge il body di sync in due fasi: prima conserva gli
-// array come JSON grezzo, ne conta gli elementi e solo se il batch rientra
-// nel limite li decodifica nei DTO. Così un array enorme viene rifiutato con
-// 413 senza allocare prima tutti i modelli (il solo limite di byte non
-// impedisce a un body da 64 MiB di contenere centinaia di migliaia di
-// oggetti con molti campi).
+var errBatchTooLarge = errors.New("troppi elementi nel batch")
+
+// decodeSyncRequest legge il body in UNA passata streaming: gli array vengono
+// decodificati direttamente nei DTO e contati mentre scorrono. Il vecchio
+// decoder copiava ogni array in RawMessage, lo rileggeva con Token() (che
+// materializza ogni stringa) e infine lo decodificava: tre passate e circa
+// il triplo delle allocazioni. Il limite maxBatchSize resta globale su
+// folders+notes+attachments e viene verificato dopo ogni elemento.
 func decodeSyncRequest(w http.ResponseWriter, r *http.Request, maxBytes int64) (*models.SyncRequest, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-
-	var env struct {
-		LastSyncedAt int64           `json:"last_synced_at"`
-		Folders      json.RawMessage `json:"folders"`
-		Notes        json.RawMessage `json:"notes"`
-		Attachments  json.RawMessage `json:"attachments"`
-		Ordering     json.RawMessage `json:"ordering"`
-	}
 	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(&env); err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "payload troppo grande")
-		} else {
-			httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
-		}
+
+	tok, err := dec.Token()
+	if err != nil {
+		writeSyncDecodeError(w, err)
 		return nil, false
 	}
-	var extra json.RawMessage
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
+	if tok == nil { // body "null": accettato come richiesta vuota, come prima
+		if err := ensureSyncJSONEnd(dec); err != nil {
+			writeSyncDecodeError(w, err)
+			return nil, false
+		}
+		return &models.SyncRequest{}, true
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		writeSyncDecodeError(w, errors.New("atteso un oggetto JSON"))
 		return nil, false
 	}
 
-	nFolders, err := countJSONArray(env.Folders)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
+	req := &models.SyncRequest{}
+	var counts [3]int
+	total := 0
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			writeSyncDecodeError(w, err)
+			return nil, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			writeSyncDecodeError(w, errors.New("chiave JSON non valida"))
+			return nil, false
+		}
+		// encoding/json abbina i campi struct senza distinzione di maiuscole:
+		// manteniamo la stessa tolleranza (es. "Notes" ≡ "notes").
+		switch strings.ToLower(key) {
+		case "last_synced_at":
+			if err := dec.Decode(&req.LastSyncedAt); err != nil {
+				writeSyncDecodeError(w, err)
+				return nil, false
+			}
+		case "folders":
+			n, _, err := decodeSyncArray(dec, &req.Folders)
+			total += n - counts[0]
+			counts[0] = n
+			if total > maxBatchSize {
+				writeSyncDecodeError(w, errBatchTooLarge)
+				return nil, false
+			}
+			if err != nil {
+				writeSyncDecodeError(w, err)
+				return nil, false
+			}
+		case "notes":
+			n, _, err := decodeSyncArray(dec, &req.Notes)
+			total += n - counts[1]
+			counts[1] = n
+			if total > maxBatchSize {
+				writeSyncDecodeError(w, errBatchTooLarge)
+				return nil, false
+			}
+			if err != nil {
+				writeSyncDecodeError(w, err)
+				return nil, false
+			}
+		case "attachments":
+			n, present, err := decodeSyncArray(dec, &req.Attachments)
+			req.AttachmentsOptIn = present
+			total += n - counts[2]
+			counts[2] = n
+			if total > maxBatchSize {
+				writeSyncDecodeError(w, errBatchTooLarge)
+				return nil, false
+			}
+			if err != nil {
+				writeSyncDecodeError(w, err)
+				return nil, false
+			}
+		case "ordering":
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				writeSyncDecodeError(w, err)
+				return nil, false
+			}
+			req.Ordering = nil
+			if !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				var push models.OrderingPush
+				if err := json.Unmarshal(raw, &push); err != nil {
+					writeSyncDecodeError(w, err)
+					return nil, false
+				}
+				if push.BaseVersion < 0 {
+					httpx.WriteError(w, http.StatusBadRequest, "base_version non valida")
+					return nil, false
+				}
+				if len(push.Data) > maxOrderingBytes {
+					httpx.WriteError(w, http.StatusRequestEntityTooLarge, "dati di posizionamento troppo grandi")
+					return nil, false
+				}
+				if !isJSONObject(push.Data) {
+					httpx.WriteError(w, http.StatusBadRequest, "dati di posizionamento non validi")
+					return nil, false
+				}
+				req.Ordering = &push
+			}
+		default:
+			var discard json.RawMessage
+			if err := dec.Decode(&discard); err != nil {
+				writeSyncDecodeError(w, err)
+				return nil, false
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil { // '}'
+		writeSyncDecodeError(w, err)
 		return nil, false
 	}
-	nNotes, err := countJSONArray(env.Notes)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
+	if err := ensureSyncJSONEnd(dec); err != nil {
+		writeSyncDecodeError(w, err)
 		return nil, false
-	}
-	nAttachments, err := countJSONArray(env.Attachments)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
-		return nil, false
-	}
-	if nFolders+nNotes+nAttachments > maxBatchSize {
-		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "troppi elementi nel batch")
-		return nil, false
-	}
-
-	req := &models.SyncRequest{LastSyncedAt: env.LastSyncedAt}
-	if len(env.Folders) > 0 {
-		if err := json.Unmarshal(env.Folders, &req.Folders); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
-			return nil, false
-		}
-	}
-	if len(env.Notes) > 0 {
-		if err := json.Unmarshal(env.Notes, &req.Notes); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
-			return nil, false
-		}
-	}
-	if len(env.Attachments) > 0 && !bytes.Equal(bytes.TrimSpace(env.Attachments), []byte("null")) {
-		req.AttachmentsOptIn = true
-		if err := json.Unmarshal(env.Attachments, &req.Attachments); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
-			return nil, false
-		}
-	}
-	if len(env.Ordering) > 0 && !bytes.Equal(bytes.TrimSpace(env.Ordering), []byte("null")) {
-		var push models.OrderingPush
-		if err := json.Unmarshal(env.Ordering, &push); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
-			return nil, false
-		}
-		if push.BaseVersion < 0 {
-			httpx.WriteError(w, http.StatusBadRequest, "base_version non valida")
-			return nil, false
-		}
-		if len(push.Data) > maxOrderingBytes {
-			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "dati di posizionamento troppo grandi")
-			return nil, false
-		}
-		if !isJSONObject(push.Data) {
-			httpx.WriteError(w, http.StatusBadRequest, "dati di posizionamento non validi")
-			return nil, false
-		}
-		req.Ordering = &push
 	}
 	return req, true
+}
+
+// decodeSyncArray decodifica un array nell slice destinazione, azzerandola
+// prima (una chiave duplicata deve avere la semantica last-wins del decoder
+// struct precedente). present=false per null/assente.
+//
+// Se un elemento ha la forma sbagliata (UnmarshalTypeError) il decode è già
+// stato consumato: si continua a CONTARE gli elementi grezzi e si restituisce
+// l'errore solo alla fine. Così il chiamante può dare la precedenza al 413
+// quando il batch nel suo complesso supera maxBatchSize, come faceva il
+// vecchio preflight che contava prima di decodificare.
+func decodeSyncArray[T any](dec *json.Decoder, dst *[]T) (count int, present bool, firstErr error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, false, err
+	}
+	if tok == nil { // null
+		*dst = nil
+		return 0, false, nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return 0, false, errors.New("atteso un array JSON")
+	}
+	*dst = (*dst)[:0]
+	for dec.More() {
+		var item T
+		err := dec.Decode(&item)
+		count++
+		if err == nil {
+			if firstErr == nil {
+				*dst = append(*dst, item)
+			}
+		} else {
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &typeErr) {
+				return count, true, err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+		if count > maxBatchSize {
+			return count, true, errBatchTooLarge
+		}
+	}
+	if _, err := dec.Token(); err != nil { // ']'
+		return count, true, err
+	}
+	return count, true, firstErr
+}
+
+// ensureSyncJSONEnd rifiuta valori accodati dopo l'oggetto radice.
+func ensureSyncJSONEnd(dec *json.Decoder) error {
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("contenuto extra dopo il JSON")
+	}
+	return nil
+}
+
+func writeSyncDecodeError(w http.ResponseWriter, err error) {
+	var mbe *http.MaxBytesError
+	switch {
+	case errors.Is(err, errBatchTooLarge):
+		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "troppi elementi nel batch")
+	case errors.As(err, &mbe):
+		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "payload troppo grande")
+	default:
+		httpx.WriteError(w, http.StatusBadRequest, "body JSON non valido")
+	}
 }
 
 // isJSONObject accetta solo un oggetto JSON non nullo: è la forma del blob di
@@ -625,84 +734,6 @@ func isJSONObject(raw json.RawMessage) bool {
 	}
 	var probe any
 	return json.Unmarshal(trimmed, &probe) == nil
-}
-
-// countJSONArray conta gli elementi di un array JSON senza costruire i
-// valori intermedi. Si ferma appena supera maxBatchSize: al chiamante basta
-// sapere che il limite è stato superato.
-func countJSONArray(raw json.RawMessage) (int, error) {
-	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		return 0, nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
-	if err != nil {
-		return 0, err
-	}
-	d, ok := tok.(json.Delim)
-	if !ok || d != '[' {
-		return 0, errors.New("atteso un array JSON")
-	}
-	count := 0
-	for dec.More() {
-		count++
-		if count > maxBatchSize {
-			return count, nil
-		}
-		if err := skipJSONValue(dec); err != nil {
-			return 0, err
-		}
-	}
-	tok, err = dec.Token()
-	if err != nil {
-		return 0, err
-	}
-	if d, ok := tok.(json.Delim); !ok || d != ']' {
-		return 0, errors.New("array JSON non chiuso")
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return 0, errors.New("contenuto extra dopo l'array")
-	}
-	return count, nil
-}
-
-// skipJSONValue consuma un valore JSON arbitrario (oggetto, array o
-// scalare) usando solo i token del decoder, senza materializzarlo.
-func skipJSONValue(dec *json.Decoder) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	d, ok := tok.(json.Delim)
-	if !ok {
-		return nil
-	}
-	switch d {
-	case '{':
-		for dec.More() {
-			if _, err := dec.Token(); err != nil { // chiave
-				return err
-			}
-			if err := skipJSONValue(dec); err != nil {
-				return err
-			}
-		}
-		if _, err := dec.Token(); err != nil { // '}'
-			return err
-		}
-	case '[':
-		for dec.More() {
-			if err := skipJSONValue(dec); err != nil {
-				return err
-			}
-		}
-		if _, err := dec.Token(); err != nil { // ']'
-			return err
-		}
-	default:
-		return errors.New("delimitatore JSON inatteso")
-	}
-	return nil
 }
 
 // syncResult è l'esito di process: esattamente uno tra resp (successo),
