@@ -162,6 +162,20 @@ func (t *timingWriter) Write(b []byte) (int, error) {
 	return t.ResponseWriter.Write(b)
 }
 
+// ReadFrom permette a io.Copy (http.ServeContent) di usare sendfile quando il
+// writer sottostante lo supporta: senza, ogni download di allegato copia in
+// user space con buffer da 32 KiB. Stamp/status si comportano come in Write.
+func (t *timingWriter) ReadFrom(r io.Reader) (int64, error) {
+	if !t.done {
+		t.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := t.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	// Wrapper senza ReaderFrom: evita la ricorsione su se stesso.
+	return io.Copy(struct{ io.Writer }{t.ResponseWriter}, r)
+}
+
 // Flush mantiene l'interfaccia http.Flusher visibile agli handler, come fa
 // già il writer di Gzip: avvolgere il writer non deve togliere capacità.
 func (t *timingWriter) Flush() {

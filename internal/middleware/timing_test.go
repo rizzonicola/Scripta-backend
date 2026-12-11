@@ -215,3 +215,46 @@ func TestTiming_ConGzipEsterno(t *testing.T) {
 		t.Errorf("Gzip non applicato")
 	}
 }
+
+// readFromRecorder simula *http.response: implementa io.ReaderFrom e conta
+// quante volte il percorso zero-copy viene scelto.
+type readFromRecorder struct {
+	*httptest.ResponseRecorder
+	calls int
+}
+
+func (r *readFromRecorder) ReadFrom(src io.Reader) (int64, error) {
+	r.calls++
+	return io.Copy(r.ResponseRecorder, src)
+}
+
+func TestTiming_ReadFromDelegaAlWriterSottostante(t *testing.T) {
+	const payload = "contenuto del blob da scaricare"
+	h := timing(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "allegato.bin", time.Unix(0, 0), strings.NewReader(payload))
+	}), time.Hour, noLog)
+
+	rec := &readFromRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/blobs/download", nil))
+	if rec.calls != 1 {
+		t.Fatalf("ReadFrom chiamato %d volte, attesa 1", rec.calls)
+	}
+	if rec.Body.String() != payload {
+		t.Fatalf("body=%q, atteso %q", rec.Body.String(), payload)
+	}
+	parseServerTiming(t, rec.Header())
+}
+
+func TestTiming_ReadFromSenzaReaderFromCopiaComunque(t *testing.T) {
+	const payload = "contenuto del blob"
+	h := timing(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "allegato.bin", time.Unix(0, 0), strings.NewReader(payload))
+	}), time.Hour, noLog)
+
+	rec := httptest.NewRecorder() // non implementa io.ReaderFrom
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/blobs/download", nil))
+	if rec.Body.String() != payload {
+		t.Fatalf("body=%q, atteso %q", rec.Body.String(), payload)
+	}
+	parseServerTiming(t, rec.Header())
+}
