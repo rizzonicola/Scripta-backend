@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"sync"
 )
 
 // OrderingRepo conserva il blob di posizionamento dell'account. Il server non
@@ -13,6 +14,17 @@ import (
 type OrderingRepo struct {
 	db execer
 }
+
+// orderingValidated ricorda l'ULTIMA versione del blob per cui json.Valid è
+// già passato: il controllo costa una scansione fino a 1 MiB a ogni sync, ma
+// lo stesso (userID, version) non può cambiare contenuto nel percorso
+// supportato (Apply/Reset incrementano sempre version). Un blob corrotto non
+// viene mai memorizzato: continua a essere validato e sostituito con "{}".
+//
+// shortcut: le entry non vengono rimosse quando un utente viene cancellato
+// (userID + int64, pochi byte); se il numero di account crescesse molto,
+// aggiungere un limite di dimensione.
+var orderingValidated sync.Map // userID -> int64
 
 func NewOrderingRepo(d execer) *OrderingRepo {
 	return &OrderingRepo{db: d}
@@ -35,8 +47,12 @@ func (r *OrderingRepo) Get(ctx context.Context, userID string) (int64, json.RawM
 	if err != nil {
 		return 0, nil, err
 	}
-	if !json.Valid([]byte(raw)) {
-		raw = "{}"
+	if v, ok := orderingValidated.Load(userID); !ok || v.(int64) != version {
+		if !json.Valid([]byte(raw)) {
+			raw = "{}"
+		} else {
+			orderingValidated.Store(userID, version)
+		}
 	}
 	return version, json.RawMessage(raw), nil
 }

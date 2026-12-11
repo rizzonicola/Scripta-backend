@@ -332,15 +332,11 @@ func (h *SyncHandler) nowMillis() int64 {
 // stamp viene consegnato: il client riprova.
 func (h *SyncHandler) reserveStampTx(ctx context.Context, tx *sql.Tx) (int64, error) {
 	state := db.NewSyncStateRepo(tx)
-	stamp, err := state.AllocateStamp(ctx, h.nowMillis())
+	stamp, hwm, hwmSet, err := state.AllocateStampAndHWM(ctx, h.nowMillis())
 	if err != nil {
 		return 0, err
 	}
-	hwm, err := state.GetInt(ctx, db.StampHWMKey)
-	if err != nil {
-		return 0, err
-	}
-	if stamp >= hwm {
+	if !hwmSet || stamp >= hwm {
 		if err := state.SetMaxInt(ctx, db.StampHWMKey, stamp+stampLease.Milliseconds()); err != nil {
 			return 0, err
 		}
@@ -509,9 +505,10 @@ func (h *SyncHandler) Sync(w http.ResponseWriter, r *http.Request) {
 	case res.aborted:
 		return // client disconnesso
 	case res.rejected != nil:
-		// Una riga di riepilogo per ogni 422, con la versione dell'app (solo
-		// per capire chi sta inviando cosa; nessun titolo né contenuto).
-		log.Printf("sync: 422, %d elementi rifiutati (client=%s)", len(res.rejected), clientTag(r))
+		// Un batch può contenere decine di migliaia di elementi invalidi:
+		// una riga di log per elemento amplificherebbe il log senza
+		// aggiungere nulla (l'elenco completo è già nel body 422).
+		logRejected(res.rejected, clientTag(r))
 		httpx.WriteJSON(w, http.StatusUnprocessableEntity, models.SyncRejectedResponse{
 			Error:    "alcuni elementi sono stati rifiutati: dati non validi",
 			Rejected: res.rejected,
@@ -846,6 +843,24 @@ type syncResult struct {
 
 func failure(status int, msg string) syncResult { return syncResult{status: status, message: msg} }
 
+// logRejected riassume gli elementi rifiutati invece di loggarne uno per
+// riga: un batch di 100.000 elementi invalidi produrrebbe 100.000 righe.
+// Dettaglio solo per i primi 20 (con ID troncato), poi conteggi per motivo;
+// l'elenco completo viaggia comunque nel body 422.
+func logRejected(rejected []models.RejectedItem, client string) {
+	reasons := make(map[string]int, 4)
+	for _, item := range rejected {
+		reasons[item.Reason]++
+	}
+	log.Printf("sync: 422, %d elementi rifiutati (client=%s, motivi=%v)", len(rejected), client, reasons)
+	for i, item := range rejected {
+		if i == 20 {
+			break
+		}
+		log.Printf("sync: elemento rifiutato %s %s: %s", item.Kind, truncateForLog(item.ID), item.Reason)
+	}
+}
+
 func (h *SyncHandler) process(ctx context.Context, userID string, req *models.SyncRequest) syncResult {
 	release, ok := h.userLocks.acquire(ctx, userID)
 	if !ok {
@@ -1011,7 +1026,6 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 		won, err := notesTx.UpsertLWW(ctx, note)
 		if err != nil {
 			if db.IsOwnershipViolation(err) {
-				log.Printf("sync: nota %s rifiutata, folder_id non valido o non dell'utente", nc.ID)
 				rejected = append(rejected, models.RejectedItem{Kind: "note", ID: nc.ID, Reason: "invalid_folder_id"})
 				continue
 			}
@@ -1357,7 +1371,6 @@ func applyFolders(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.No
 			// parent_id inesistente o di un altro utente: rifiuto ESPLICITO (non
 			// più scarto silenzioso). Il batch verrà annullato per intero e il
 			// client NON avanzerà il cursore.
-			log.Printf("sync: cartella %s rifiutata, parent_id non valido o non dell'utente", fc.ID)
 			rejected = append(rejected, item)
 		}
 	}
@@ -1375,12 +1388,10 @@ func applyFolders(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.No
 		case folderRejected:
 			rejected = append(rejected, item)
 		case folderParentMissing:
-			log.Printf("sync: cartella %s rifiutata, il genitore indicato nel batch non è valido", fc.ID)
 			rejected = append(rejected, item)
 		}
 	}
 	for _, fc := range cyclic {
-		log.Printf("sync: cartella %s rifiutata, ciclo o dipendenza irrisolvibile fra cartelle del batch", fc.ID)
 		rejected = append(rejected, models.RejectedItem{Kind: "folder", ID: fc.ID, Reason: "invalid_parent_id"})
 	}
 	return rejected, nil

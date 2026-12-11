@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -41,8 +42,9 @@ func TestAcceptsGzip(t *testing.T) {
 }
 
 func TestGzipCompressesWhenAccepted(t *testing.T) {
+	body := strings.Repeat("hello", 400) // > gzipMinBytes
 	handler := Gzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "hello")
+		_, _ = io.WriteString(w, body)
 	}))
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
@@ -57,12 +59,35 @@ func TestGzipCompressesWhenAccepted(t *testing.T) {
 		t.Fatalf("gzip.NewReader: %v", err)
 	}
 	defer zr.Close()
-	body, err := io.ReadAll(zr)
+	got, err := io.ReadAll(zr)
 	if err != nil {
 		t.Fatalf("ReadAll: %v", err)
 	}
-	if string(body) != "hello" {
-		t.Fatalf("body = %q, want hello", body)
+	if string(got) != body {
+		t.Fatalf("body = %q, want %q", got, body)
+	}
+}
+
+// TestGzipLeavesSmallResponseUncompressed: sotto la soglia non si comprime,
+// così un JSON/errore breve conserva Content-Length e non paga header/CPU.
+func TestGzipLeavesSmallResponseUncompressed(t *testing.T) {
+	handler := Gzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"ok"}`)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/user/settings", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("risposta piccola compressa: Content-Encoding = %q", got)
+	}
+	if got := rec.Body.String(); got != `{"status":"ok"}` {
+		t.Fatalf("body = %q", got)
+	}
+	if got := rec.Header().Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+		t.Fatalf("Vary = %q, atteso Accept-Encoding", got)
 	}
 }
 
@@ -144,7 +169,7 @@ func TestGzipSkipsBlobRoutesButCompressesSync(t *testing.T) {
 		}
 	}
 	handler := Gzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "payload")
+		_, _ = io.WriteString(w, strings.Repeat("payload", 400))
 	}))
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/sync", nil)
 	req.Header.Set("Accept-Encoding", "gzip")

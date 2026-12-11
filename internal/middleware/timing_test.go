@@ -204,7 +204,7 @@ func TestTiming_ConGzipEsterno(t *testing.T) {
 	// arrivare anche quando il corpo è compresso.
 	h := timing(Gzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"ok":true}`))
+		w.Write([]byte(`{"ok":true,"payload":"` + strings.Repeat("x", 1024) + `"}`))
 	})), time.Hour, noLog)
 	req := httptest.NewRequest("GET", "/api/v1/user/settings", nil)
 	req.Header.Set("Accept-Encoding", "gzip")

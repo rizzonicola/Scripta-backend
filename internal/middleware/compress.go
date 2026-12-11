@@ -9,6 +9,11 @@ import (
 	"sync"
 )
 
+// gzipMinBytes è la soglia sotto la quale la risposta viaggia in chiaro:
+// comprimere un JSON di 40 byte o un redirect aggiunge header e CPU senza
+// ridurre i byte utili. Sopra la soglia si comprime come prima.
+const gzipMinBytes = 1 << 10
+
 // gzipWriterPool riusa i *gzip.Writer tra una richiesta e l'altra: allocare
 // un nuovo writer (e i relativi buffer interni, ~32-64KB) ad ogni risposta
 // sarebbe pressione GC inutile su un server che comprime ogni singola
@@ -21,42 +26,94 @@ var gzipWriterPool = sync.Pool{
 	},
 }
 
-// gzipResponseWriter inoltra i byte scritti dagli handler al *gzip.Writer
-// invece che direttamente al client, e rimuove Content-Length (che dopo la
-// compressione non è più noto in anticipo: gli handler di questo progetto
-// non lo impostano comunque esplicitamente, ma la rimozione è difensiva).
+// gzipResponseWriter trattiene i primi gzipMinBytes byte prima di decidere:
+// se la risposta finisce prima, la scrive in chiaro (Content-Length e header
+// originali intatti); altrimenti attiva gzip e svuota il buffer compresso.
+// Un Flush esplicito dell'handler forza subito gzip: lo streaming non può
+// aspettare la soglia.
 type gzipResponseWriter struct {
 	http.ResponseWriter
-	gz          *gzip.Writer
-	wroteHeader bool
+	gz *gzip.Writer
+
+	status        int  // status passato a WriteHeader, 0 se non ancora chiamato
+	headerWritten bool // header fisici già inviati al client
+	gzipStarted   bool
+	buf           []byte
 }
 
 func (g *gzipResponseWriter) WriteHeader(status int) {
-	g.Header().Del("Content-Length")
-	g.wroteHeader = true
-	g.ResponseWriter.WriteHeader(status)
+	if g.status != 0 {
+		return // come net/http: le chiamate successive sono ignorate
+	}
+	g.status = status
 }
 
 func (g *gzipResponseWriter) Write(b []byte) (int, error) {
-	if !g.wroteHeader {
-		g.WriteHeader(http.StatusOK)
+	if g.status == 0 {
+		g.status = http.StatusOK
+	}
+	if !g.gzipStarted {
+		if len(g.buf)+len(b) < gzipMinBytes {
+			g.buf = append(g.buf, b...)
+			return len(b), nil
+		}
+		g.startGzip()
 	}
 	return g.gz.Write(b)
 }
 
-// Unwrap permette a http.ResponseController (e alle API che lo usano, come
-// Flush) di raggiungere il writer HTTP sottostante invece di fermarsi al
-// wrapper gzip.
+// startGzip invia gli header con Content-Encoding e comprime il buffer.
+func (g *gzipResponseWriter) startGzip() {
+	g.gzipStarted = true
+	g.Header().Del("Content-Length")
+	g.Header().Set("Content-Encoding", "gzip")
+	g.writeHeader()
+	if len(g.buf) > 0 {
+		_, _ = g.gz.Write(g.buf)
+		g.buf = nil
+	}
+}
+
+func (g *gzipResponseWriter) writeHeader() {
+	if g.headerWritten {
+		return
+	}
+	g.headerWritten = true
+	status := g.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	g.ResponseWriter.WriteHeader(status)
+}
+
+// finish chiude la risposta: se la soglia non è stata superata scrive il
+// buffer in chiaro, altrimenti termina lo stream gzip.
+func (g *gzipResponseWriter) finish() {
+	if g.gzipStarted {
+		_ = g.gz.Close()
+		return
+	}
+	if g.status == 0 && len(g.buf) == 0 {
+		return // nessuna scrittura: lascia decidere a net/http (200, no body)
+	}
+	g.writeHeader()
+	if len(g.buf) > 0 {
+		_, _ = g.ResponseWriter.Write(g.buf)
+	}
+}
+
+// Unwrap permette a http.ResponseController (e alle API che lo usano) di
+// raggiungere il writer HTTP sottostante invece di fermarsi al wrapper.
 func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
 	return g.ResponseWriter
 }
 
-// Flush inoltra il flush sia al gzip.Writer (svuota i byte già compressi nel
-// buffer) sia, se supportato, al ResponseWriter sottostante. Non
-// strettamente necessario per gli handler attuali (nessuno di essi fa
-// streaming incrementale), ma evita comportamenti sorprendenti se in futuro
-// un handler chiamasse Flush esplicitamente.
+// Flush forza l'attivazione di gzip: un handler che fa streaming non può
+// aspettare la soglia. Poi inoltra il flush al gzip.Writer e al writer HTTP.
 func (g *gzipResponseWriter) Flush() {
+	if !g.gzipStarted {
+		g.startGzip()
+	}
 	_ = g.gz.Flush()
 	if f, ok := g.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
@@ -109,8 +166,8 @@ func acceptsGzip(values []string) bool {
 // Gzip comprime il corpo delle risposte quando il client dichiara supporto
 // per gzip (header Accept-Encoding), senza alcun impatto sui contratti API:
 // stessi status code, stesso JSON/HTML/Markdown nel body, semplicemente
-// trasferito compresso. I client HTTP moderni (inclusi tutti i client
-// mobile/browser tipici di Scripta) decodificano gzip in modo trasparente.
+// trasferito compresso. Le risposte più corte di gzipMinBytes restano in
+// chiaro: comprimerle costerebbe CPU e header in più.
 //
 // Non comprime se il client non dichiara Accept-Encoding: gzip (es. la
 // HEALTHCHECK di Docker via wget senza opzioni), lasciando la risposta
@@ -132,14 +189,16 @@ func Gzip(next http.Handler) http.Handler {
 
 		gz := gzipWriterPool.Get().(*gzip.Writer)
 		gz.Reset(w)
+		grw := &gzipResponseWriter{ResponseWriter: w, gz: gz}
 		defer func() {
-			_ = gz.Close()
+			grw.finish()
 			gzipWriterPool.Put(gz)
 		}()
 
-		w.Header().Set("Content-Encoding", "gzip")
+		// Vale anche per le risposte piccole servite in chiaro: un proxy non
+		// deve riusare la variante gzip per un client che non la accetta.
 		w.Header().Add("Vary", "Accept-Encoding")
 
-		next.ServeHTTP(&gzipResponseWriter{ResponseWriter: w, gz: gz}, r)
+		next.ServeHTTP(grw, r)
 	})
 }

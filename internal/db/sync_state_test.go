@@ -71,3 +71,31 @@ func TestMigrateTwiceKeepsSyncStateRows(t *testing.T) {
 		t.Fatalf("hwm perso dopo la migrate: %d", got)
 	}
 }
+
+// TestSyncStateAllocateStampAndHWM verifica il supporto di RETURNING nel
+// driver e la lettura dell'HWM nella stessa istruzione (SCR-21.D).
+func TestSyncStateAllocateStampAndHWM(t *testing.T) {
+	conn, err := Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	r := NewSyncStateRepo(conn)
+	ctx := context.Background()
+
+	stamp, hwm, hwmSet, err := r.AllocateStampAndHWM(ctx, 100)
+	if err != nil || stamp != 100 || hwmSet || hwm != 0 {
+		t.Fatalf("prima allocazione: stamp=%d hwm=%d set=%v err=%v", stamp, hwm, hwmSet, err)
+	}
+	if err := r.SetMaxInt(ctx, StampHWMKey, 160000); err != nil {
+		t.Fatal(err)
+	}
+	stamp, hwm, hwmSet, err = r.AllocateStampAndHWM(ctx, 50)
+	if err != nil || stamp != 101 || !hwmSet || hwm != 160000 {
+		t.Fatalf("seconda allocazione: stamp=%d hwm=%d set=%v err=%v", stamp, hwm, hwmSet, err)
+	}
+	stamp, hwm, hwmSet, err = r.AllocateStampAndHWM(ctx, 200000)
+	if err != nil || stamp != 200000 || !hwmSet || hwm != 160000 {
+		t.Fatalf("allocazione con candidato avanti: stamp=%d hwm=%d set=%v err=%v", stamp, hwm, hwmSet, err)
+	}
+}

@@ -73,3 +73,24 @@ func (r *SyncStateRepo) AllocateStamp(ctx context.Context, candidate int64) (int
 	}
 	return r.GetInt(ctx, StampLastKey)
 }
+
+// AllocateStampAndHWM fa in una sola istruzione quello che AllocateStamp +
+// GetInt (e l'eventuale SetMaxInt) facevano in tre/quattro: assegna lo stamp
+// e restituisce l'high-water mark corrente. In modalità embedded replica ogni
+// statement è un round-trip verso il primario, quindi il risparmio è reale.
+//
+// RETURNING è valutato dopo l'upsert; la subquery legge l'altra riga
+// (StampHWMKey), che questa istruzione non modifica. hwmSet è false alla
+// prima sync, quando la chiave non esiste ancora.
+func (r *SyncStateRepo) AllocateStampAndHWM(ctx context.Context, candidate int64) (stamp, hwm int64, hwmSet bool, err error) {
+	var h sql.NullInt64
+	err = r.db.QueryRowContext(ctx, `
+		INSERT INTO sync_state (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = max(sync_state.value + 1, excluded.value)
+		RETURNING value, (SELECT value FROM sync_state WHERE key = ?)
+	`, StampLastKey, candidate, StampHWMKey).Scan(&stamp, &h)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return stamp, h.Int64, h.Valid, nil
+}
