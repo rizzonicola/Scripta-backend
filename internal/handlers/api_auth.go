@@ -99,13 +99,32 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.Users.GetByUsername(r.Context(), username)
+	// Il gate bcrypt è acquisito PRIMA della lettura dell'utente: sotto
+	// sovraccarico anche un username inesistente riceve lo stesso 503, senza
+	// diventare un oracolo di esistenza (SCR-17).
+	var user *models.User
+	passwordOK := false
+	err := auth.UsePasswordSlot(r.Context(), func() error {
+		var lookupErr error
+		user, lookupErr = h.Users.GetByUsername(r.Context(), username)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		passwordOK = user != nil && auth.CheckPasswordHeld(user.PasswordHash, req.Password)
+		return nil
+	})
+	if errors.Is(err, auth.ErrBcryptBusy) {
+		w.Header().Set("Retry-After", "1")
+		httpx.WriteErrorCode(w, http.StatusServiceUnavailable,
+			"autenticazione temporaneamente occupata, riprovare", "service_unavailable")
+		return
+	}
 	if err != nil {
 		log.Printf("login: errore lettura utente: %v", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "errore interno")
 		return
 	}
-	if user == nil || !auth.CheckPassword(user.PasswordHash, req.Password) {
+	if !passwordOK {
 		sleepUntilMinResponseTime(start)
 		httpx.WriteErrorCode(w, http.StatusUnauthorized, "credenziali non valide", "invalid_credentials")
 		return
