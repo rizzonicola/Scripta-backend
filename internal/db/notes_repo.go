@@ -36,8 +36,10 @@ func NewNotesRepo(d execer) *NotesRepo {
 // utente.
 func (r *NotesRepo) Get(ctx context.Context, userID, id string) (*models.Note, error) {
 	var n models.Note
+	// CAST a BLOB come nel pull: evita il time-sniffing di go-libsql, che
+	// riformatta un testo simile a una data (SCR-15).
 	err := r.db.QueryRowContext(ctx,
-		`SELECT id, user_id, title, content, folder_id, is_favorite, is_pinned, order_index, created_at, updated_at, synced_at, deleted_at
+		`SELECT id, user_id, CAST(title AS BLOB), CAST(content AS BLOB), folder_id, is_favorite, is_pinned, order_index, created_at, updated_at, synced_at, deleted_at
 		 FROM notes WHERE id = ? AND user_id = ?`,
 		id, userID,
 	).Scan(&n.ID, &n.UserID, &n.Title, &n.Content, &n.FolderID, &n.IsFavorite, &n.IsPinned, &n.OrderIndex, &n.CreatedAt, &n.UpdatedAt, &n.SyncedAt, &n.DeletedAt)

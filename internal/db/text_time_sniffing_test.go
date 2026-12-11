@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"notes-server/internal/models"
@@ -40,8 +41,11 @@ func TestPullPreservesDateLikeText(t *testing.T) {
 	}
 	if _, err := NewAttachmentsRepo(sqlDB).UpsertLWW(ctx, &models.Attachment{
 		ID: "a1", UserID: user.ID, Name: textTime, Kind: "pdf", Mime: "application/pdf",
-		CreatedAt: 1, UpdatedAt: 1, SyncedAt: 1,
+		SHA256: strings.Repeat("a", 64), CreatedAt: 1, UpdatedAt: 1, SyncedAt: 1,
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewUsersRepo(sqlDB).Create(ctx, text, "hash"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -67,5 +71,57 @@ func TestPullPreservesDateLikeText(t *testing.T) {
 	}
 	if len(attachments) != 1 || attachments[0].Name != textTime {
 		t.Fatalf("nome allegato trasformato: %+v", attachments)
+	}
+
+	// Stessa corruzione sui path di lettura singola: download Markdown,
+	// nome file di un allegato, login/dashboard per un username a forma di
+	// data.
+	note, err := NewNotesRepo(sqlDB).Get(ctx, user.ID, "n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if note == nil || note.Title != text || note.Content != textTime {
+		t.Fatalf("Get nota trasformata: %+v", note)
+	}
+	folder, err := NewFoldersRepo(sqlDB).Get(ctx, user.ID, "f1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if folder == nil || folder.Name != text {
+		t.Fatalf("Get cartella trasformata: %+v", folder)
+	}
+	attachment, err := NewAttachmentsRepo(sqlDB).Get(ctx, user.ID, "a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attachment == nil || attachment.Name != textTime {
+		t.Fatalf("Get allegato trasformato: %+v", attachment)
+	}
+	name, err := NewAttachmentsRepo(sqlDB).NameBySHA(ctx, user.ID, strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name != textTime {
+		t.Fatalf("NameBySHA trasformato: %q", name)
+	}
+	byName, err := NewUsersRepo(sqlDB).GetByUsername(ctx, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byName == nil || byName.Username != text {
+		t.Fatalf("GetByUsername trasformato: %+v", byName)
+	}
+	list, err := NewUsersRepo(sqlDB).List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, u := range list {
+		if u.Username == text {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("username trasformato nella List: %+v", list)
 	}
 }

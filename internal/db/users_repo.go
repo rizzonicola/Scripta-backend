@@ -116,7 +116,7 @@ func isUniqueUsernameViolation(err error) bool {
 // l'esposizione accidentale.
 func (r *UsersRepo) List(ctx context.Context, search string) ([]models.User, error) {
 	// La formula dello spazio è la stessa di StorageRepo.Usage.
-	query := `SELECT users.id, users.username, users.created_at, users.blocked_at, users.rate_limit_exempt, users.storage_quota_bytes,` +
+	query := `SELECT users.id, CAST(users.username AS BLOB), users.created_at, users.blocked_at, users.rate_limit_exempt, users.storage_quota_bytes,` +
 		storageUsageSQL("users.id") + `
 		FROM users`
 	var args []any
@@ -166,7 +166,7 @@ func escapeLike(s string) string {
 // account distinti: il case è parte dell'identità.
 func (r *UsersRepo) GetByUsername(ctx context.Context, username string) (*models.User, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT id, username, password_hash, password_version, created_at, blocked_at, rate_limit_exempt, storage_quota_bytes
+		`SELECT id, CAST(username AS BLOB), password_hash, password_version, created_at, blocked_at, rate_limit_exempt, storage_quota_bytes
 		 FROM users WHERE username = ? COLLATE BINARY`, username,
 	)
 	u, err := scanUserRow(row)
@@ -179,7 +179,7 @@ func (r *UsersRepo) GetByUsername(ctx context.Context, username string) (*models
 // GetByID recupera un utente per ID.
 func (r *UsersRepo) GetByID(ctx context.Context, id string) (*models.User, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT id, username, password_hash, password_version, created_at, blocked_at, rate_limit_exempt, storage_quota_bytes
+		`SELECT id, CAST(username AS BLOB), password_hash, password_version, created_at, blocked_at, rate_limit_exempt, storage_quota_bytes
 		 FROM users WHERE id = ?`, id,
 	)
 	u, err := scanUserRow(row)

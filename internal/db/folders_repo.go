@@ -24,7 +24,7 @@ func NewFoldersRepo(d execer) *FoldersRepo {
 func (r *FoldersRepo) Get(ctx context.Context, userID, id string) (*models.Folder, error) {
 	var f models.Folder
 	err := r.db.QueryRowContext(ctx,
-		`SELECT id, user_id, name, parent_id, updated_at, synced_at, deleted_at
+		`SELECT id, user_id, CAST(name AS BLOB), parent_id, updated_at, synced_at, deleted_at
 		 FROM folders WHERE id = ? AND user_id = ?`,
 		id, userID,
 	).Scan(&f.ID, &f.UserID, &f.Name, &f.ParentID, &f.UpdatedAt, &f.SyncedAt, &f.DeletedAt)

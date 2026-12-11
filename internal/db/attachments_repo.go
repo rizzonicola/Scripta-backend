@@ -20,7 +20,7 @@ func NewAttachmentsRepo(d execer) *AttachmentsRepo {
 func (r *AttachmentsRepo) Get(ctx context.Context, userID, id string) (*models.Attachment, error) {
 	var a models.Attachment
 	err := r.db.QueryRowContext(ctx,
-		`SELECT id, user_id, name, folder_id, kind, mime, size_bytes, sha256, is_favorite, is_pinned, created_at, updated_at, synced_at, deleted_at
+		`SELECT id, user_id, CAST(name AS BLOB), folder_id, kind, mime, size_bytes, sha256, is_favorite, is_pinned, created_at, updated_at, synced_at, deleted_at
 		 FROM attachments WHERE user_id = ? AND id = ?`, userID, id,
 	).Scan(&a.ID, &a.UserID, &a.Name, &a.FolderID, &a.Kind, &a.Mime, &a.SizeBytes, &a.SHA256,
 		&a.IsFavorite, &a.IsPinned, &a.CreatedAt, &a.UpdatedAt, &a.SyncedAt, &a.DeletedAt)
@@ -169,7 +169,7 @@ func (r *AttachmentsRepo) TombstonedSHAsAt(ctx context.Context, userID string, s
 func (r *AttachmentsRepo) NameBySHA(ctx context.Context, userID, sha string) (string, error) {
 	var name string
 	err := r.db.QueryRowContext(ctx,
-		`SELECT name FROM attachments WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1`,
+		`SELECT CAST(name AS BLOB) FROM attachments WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1`,
 		userID, sha).Scan(&name)
 	if err == sql.ErrNoRows {
 		return "", nil
