@@ -80,6 +80,22 @@ func (r *FoldersRepo) ForceSet(ctx context.Context, userID, id string, updatedAt
 	return err
 }
 
+// TombstoneSubtree cancella con un solo statement tutte le sottocartelle
+// attive del sottoalbero di root (root esclusa: è già stata scritta da
+// UpsertLWW con lo stato del client). Vedi NotesRepo.TombstoneSubtree.
+func (r *FoldersRepo) TombstoneSubtree(ctx context.Context, userID, rootID string, now int64) error {
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE folders SET updated_at = ?, synced_at = ?, deleted_at = ?
+		WHERE user_id = ? AND deleted_at IS NULL AND id <> ? AND id IN (
+			WITH RECURSIVE sub(id) AS (
+				SELECT ?
+				UNION
+				SELECT f.id FROM folders f JOIN sub s ON f.user_id = ? AND f.parent_id = s.id
+			) SELECT id FROM sub
+		)`, now, now, now, userID, rootID, rootID, userID)
+	return err
+}
+
 // ListSyncedBetween restituisce le cartelle di un utente con synced_at
 // nell'intervallo (since, upTo]. Vedi NotesRepo.ListSyncedBetween per la
 // motivazione (cursore basato solo sull'orologio del server).
@@ -105,40 +121,6 @@ func (r *FoldersRepo) ListSyncedBetween(ctx context.Context, userID string, sinc
 		folders = append(folders, f)
 	}
 	return folders, rows.Err()
-}
-
-// FolderChild è una sottocartella diretta con il suo stato di cancellazione.
-// La cascade usa Active per decidere se propagare il tombstone, ma attraversa
-// anche i rami già cancellati per raggiungere eventuali discendenti attivi.
-type FolderChild struct {
-	ID     string
-	Active bool
-}
-
-// ListChildren restituisce tutte le sottocartelle dirette, tombstone inclusi,
-// in una sola query. Prima la cascade ne eseguiva due (tutti i figli + soli
-// attivi) per ogni cartella visitata.
-func (r *FoldersRepo) ListChildren(ctx context.Context, userID, parentID string) ([]FolderChild, error) {
-	rows, err := r.db.QueryContext(ctx,
-		`SELECT id, deleted_at IS NULL FROM folders WHERE user_id = ? AND parent_id = ?`,
-		userID, parentID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var children []FolderChild
-	for rows.Next() {
-		var child FolderChild
-		var active int
-		if err := rows.Scan(&child.ID, &active); err != nil {
-			return nil, err
-		}
-		child.Active = active == 1
-		children = append(children, child)
-	}
-	return children, rows.Err()
 }
 
 // PurgeExpiredTombstones rimuove definitivamente le cartelle soft-deleted il

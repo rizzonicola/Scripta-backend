@@ -1526,51 +1526,19 @@ func truncateForLog(s string) string {
 	return s
 }
 
-// cascadeSoftDeleteFolder propaga ricorsivamente (in ampiezza, senza
-// ricorsione nativa per evitare stack overflow su alberi patologicamente
-// profondi) la cancellazione di una cartella a tutte le sottocartelle e note
-// ancora attive al suo interno, usando lo stesso timestamp "now" per tutte le
-// entità toccate. Usa ForceSet (non UpsertLWW) perché la cancellazione del
-// genitore deve avere sempre la precedenza sullo stato precedente dei figli,
-// a prescindere dal loro updated_at: è un evento strutturale, non una
-// modifica di contenuto in competizione con altre.
+// cascadeSoftDeleteFolder propaga la cancellazione di una cartella a tutte
+// le sottocartelle e note ancora attive al suo interno, usando lo stesso
+// timestamp "now" per tutte le entità toccate. La propagazione è set-based
+// (due statement, CTE ricorsiva): la vecchia visita in ampiezza faceva una
+// SELECT e una UPDATE per ogni nota, migliaia di statement dentro la
+// transazione di scrittura. La semantica è quella di ForceSet: la
+// cancellazione del genitore precede sempre lo stato precedente dei figli,
+// a prescindere dal loro updated_at, perché è un evento strutturale.
 func cascadeSoftDeleteFolder(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.NotesRepo, userID, rootFolderID string, now int64) error {
-	deletedAt := now
-	queue := []string{rootFolderID}
-	visited := map[string]struct{}{rootFolderID: {}}
-
-	for len(queue) > 0 {
-		current := queue[0]
-		queue = queue[1:]
-
-		noteIDs, err := notesTx.ListActiveIDsByFolder(ctx, userID, current)
-		if err != nil {
-			return err
-		}
-		for _, id := range noteIDs {
-			if err := notesTx.ForceSet(ctx, userID, id, now, now, deletedAt); err != nil {
-				return err
-			}
-		}
-
-		children, err := foldersTx.ListChildren(ctx, userID, current)
-		if err != nil {
-			return err
-		}
-		for _, child := range children {
-			if _, seen := visited[child.ID]; seen {
-				continue
-			}
-			visited[child.ID] = struct{}{}
-			if child.Active {
-				if err := foldersTx.ForceSet(ctx, userID, child.ID, now, now, deletedAt); err != nil {
-					return err
-				}
-			}
-			queue = append(queue, child.ID)
-		}
+	if err := notesTx.TombstoneSubtree(ctx, userID, rootFolderID, now); err != nil {
+		return err
 	}
-	return nil
+	return foldersTx.TombstoneSubtree(ctx, userID, rootFolderID, now)
 }
 
 // beginTxWithRetry avvia una transazione ritentando, con backoff crescente,

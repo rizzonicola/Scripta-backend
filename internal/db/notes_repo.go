@@ -117,6 +117,25 @@ func (r *NotesRepo) ForceSet(ctx context.Context, userID, id string, updatedAt, 
 	return err
 }
 
+// TombstoneSubtree cancella con un solo statement tutte le note attive nella
+// cartella root e in tutti i suoi discendenti, compresi quelli sotto cartelle
+// già cancellate (la vecchia visita in ampiezza li attraversava comunque).
+// UNION (non UNION ALL) rende la CTE terminante anche con cicli storici.
+// updated_at = synced_at = deleted_at = now e testo azzerato: stessa semantica
+// di ForceSet, applicata però in blocco.
+func (r *NotesRepo) TombstoneSubtree(ctx context.Context, userID, rootID string, now int64) error {
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE notes SET title = '', content = '', updated_at = ?, synced_at = ?, deleted_at = ?
+		WHERE user_id = ? AND deleted_at IS NULL AND folder_id IN (
+			WITH RECURSIVE sub(id) AS (
+				SELECT ?
+				UNION
+				SELECT f.id FROM folders f JOIN sub s ON f.user_id = ? AND f.parent_id = s.id
+			) SELECT id FROM sub
+		)`, now, now, now, userID, rootID, userID)
+	return err
+}
+
 // ListSyncedBetween restituisce le note di un utente (tombstone inclusi se
 // includeTombstones) con synced_at nell'intervallo (since, upTo]. È la query
 // di "pull" della sync.
@@ -150,31 +169,6 @@ func (r *NotesRepo) ListSyncedBetween(ctx context.Context, userID string, since,
 		notes = append(notes, n)
 	}
 	return notes, rows.Err()
-}
-
-// ListActiveIDsByFolder restituisce gli ID delle note attive (non ancora
-// soft-deleted) contenute direttamente in una data cartella. Usata dalla
-// cascade soft-delete per propagare la cancellazione di una cartella a tutte
-// le note al suo interno.
-func (r *NotesRepo) ListActiveIDsByFolder(ctx context.Context, userID, folderID string) ([]string, error) {
-	rows, err := r.db.QueryContext(ctx,
-		`SELECT id FROM notes WHERE user_id = ? AND folder_id = ? AND deleted_at IS NULL`,
-		userID, folderID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
 }
 
 // PurgeExpiredTombstones rimuove definitivamente (hard delete) i tombstone il
