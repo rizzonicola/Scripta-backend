@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Fail on reachable vulnerabilities, except the documented Go 1.26.10 exception.
-
-GO-2026-6859 is fixed in Go 1.26.11, but the official go-libsql prebuilt archive
-does not link with Go 1.26.11+ (upstream issue #93). Remove the allowlist entry
-as soon as go-libsql supports a patched toolchain.
+"""Fail on any reachable vulnerability.
 
 Usage: govulncheck -json ./... > govulncheck.json; check-govulncheck.py $?
 govulncheck -json writes a stream of JSON objects, not JSONL.
@@ -12,7 +8,7 @@ govulncheck -json writes a stream of JSON objects, not JSONL.
 import json
 import sys
 
-ALLOWED = {"GO-2026-6859"}
+ALLOWED: set[str] = set()
 
 
 def reachable_ids(path: str) -> set[str]:

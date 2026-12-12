@@ -21,7 +21,7 @@ are stored separately under `BLOB_DIR` with user-scoped SHA-256 paths.
 
 ## Requirements
 
-- **Go 1.26.10** exactly (see [Toolchain pin](#toolchain-pin)).
+- **Go 1.26.12** exactly (see [Toolchain pin](#toolchain-pin)).
 - **CGO enabled** and a C compiler (`gcc`) plus glibc headers. The official
   `go-libsql` prebuilt library is glibc-based: Debian/Ubuntu work, Alpine/musl
   does not.
@@ -29,19 +29,15 @@ are stored separately under `BLOB_DIR` with user-scoped SHA-256 paths.
 
 ### Toolchain pin
 
-`go.mod` declares `go 1.26` / `toolchain go1.26.10`, and CI, the Dockerfile and
-the documented commands all pin **1.26.10**. This is deliberate:
+`go.mod` declares `go 1.26` / `toolchain go1.26.12`, and CI, the Dockerfile and
+the documented commands all pin **1.26.12**. The pin keeps builds reproducible
+and includes the standard-library security fixes that `govulncheck` reports for
+older patches (`GO-2026-6859`, `GO-2026-7037`, `GO-2026-7039`,
+`GO-2026-7052`). The official `go-libsql` prebuilt archive links successfully
+with this toolchain; the previous 1.26.10 pin is no longer needed.
 
-- Go **1.26.11+** cannot link the official `go-libsql` prebuilt archive
-  ([tursodatabase/go-libsql#93](https://github.com/tursodatabase/go-libsql/issues/93)).
-- Go 1.26.10 is affected by **GO-2026-6859** (`net/http`, `MaxBytesReader`
-  race), fixed in 1.26.11. Until the upstream linker issue is resolved, this is
-  an accepted, documented exception. Mitigate it with a reverse proxy/WAF
-  request-size limit and crash monitoring, and move to 1.26.11+ as soon as
-  `go-libsql` supports it.
-
-CI runs `govulncheck` with a narrow allowlist for `GO-2026-6859` only; any other
-reachable vulnerability fails the build.
+CI runs `govulncheck` without an allowlist: any reachable vulnerability fails
+the build.
 
 ## Project layout
 
@@ -541,7 +537,7 @@ files on the local disk are not replicated.
 ## Development
 
 ```bash
-export GOTOOLCHAIN=go1.26.10
+export GOTOOLCHAIN=go1.26.12
 export CGO_ENABLED=1
 
 gofmt -l .
@@ -556,7 +552,7 @@ Regenerate the golden contract fixtures after intentional protocol changes:
 bash scripts/record_golden_contract.sh
 ```
 
-CI runs on Ubuntu with Go 1.26.10: module verification, tidy check, gofmt, vet,
+CI runs on Ubuntu with Go 1.26.12: module verification, tidy check, gofmt, vet,
 race tests, and `govulncheck` through `scripts/check-govulncheck.py`.
 
 When using a reverse proxy, allow request bodies of at least 16 MiB for blob
@@ -564,9 +560,8 @@ PATCH requests and configure request/read timeouts accordingly. The default
 chunk recommendation is 4 MiB: each request stays well below the 100 MB body
 limit and the 100-second idle-response window documented for Cloudflare Free.
 Also set a hard global body limit at the ingress (for example nginx
-`client_max_body_size 128m;` or the equivalent WAF rule): Go 1.26.10 is
-affected by GO-2026-6859 in `net/http` `MaxBytesReader`, and the proxy limit is
-the documented mitigation until the toolchain can move to 1.26.11+.
+`client_max_body_size 128m;` or the equivalent WAF rule) as defense in depth
+against oversized requests.
 Cloudflare Tunnel needs `TRUSTED_CLIENT_IP_HEADER=cf-connecting-ip`; with
 nginx/Caddy, leave it at `none` unless the ingress overwrites the header.
 

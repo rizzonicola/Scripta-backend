@@ -5,19 +5,12 @@
 # glibc-based (Debian/Ubuntu). Alpine (musl) causa un mismatch del linker
 # dinamico e il binario non parte ("invalid ELF header" / crash al primo
 # uso del DB). Per questo la migrazione sposta anche l'immagine base.
-# Go 1.26: il binario di produzione deve includere le correzioni di sicurezza
-# della stdlib (net/http, crypto/tls, crypto/x509, html/template). Le patch
-# 1.26.9 correggono net/http, net/textproto, crypto/tls e html/template;
-# crypto/x509 richiede 1.26.10 (GO-2026-6809).
-# 1.26.10 è anche l'ultima patch che linka con l'archivio precompilato
-# ufficiale di go-libsql: da 1.26.11 il link fallisce (issue #93). Il pin è
-# quindi obbligatorio finché l'upstream non è compatibile. Resta esposta
-# GO-2026-6859 (net/http, MaxBytesReader), da mitigare con un limite di
-# richiesta al reverse proxy; rimuovere il pin appena go-libsql supporta
-# 1.26.11+.
+# Go 1.26.12: include le correzioni stdlib segnalate da govulncheck
+# (GO-2026-6859, GO-2026-7037, GO-2026-7039, GO-2026-7052) e linka
+# l'archivio precompilato di go-libsql.
 # Il tag è fissato alla patch verificata per rendere la build riproducibile.
 # Digest multi-arch (OCI index) fissato: il tag da solo può essere ripuntato.
-FROM golang:1.26.10-bookworm@sha256:23ce71337b726608afb1bc00986e630a05034a87a87ea1fc2cd1ae5cf33387eb AS builder
+FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
 
 WORKDIR /src
 

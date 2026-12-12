@@ -19,10 +19,9 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           # Versione esatta allineata a go.mod e al builder Docker.
-          # 1.26.10 è l'ultima patch che linka con l'archivio precompilato
-          # ufficiale di go-libsql (issue #93). Non usare check-latest: 1.26.11+
-          # rompe il link.
-          go-version: '1.26.10'
+          # 1.26.12 include le correzioni stdlib segnalate da govulncheck
+          # (GO-2026-6859, GO-2026-7037, GO-2026-7039, GO-2026-7052).
+          go-version: '1.26.12'
           cache: true
 
       # go-libsql è un binding CGO: gcc è già presente su ubuntu-latest.
@@ -55,6 +54,5 @@ jobs:
           govulncheck -json ./... > govulncheck.json
           status=$?
           set -e
-          # Allowlist ristretta a GO-2026-6859 (fix in Go 1.26.11, bloccata da
-          # go-libsql #93); qualunque altra vulnerabilità raggiungibile fallisce.
+          # Nessuna allowlist: qualunque vulnerabilità raggiungibile fallisce.
           python3 scripts/check-govulncheck.py "$status"
