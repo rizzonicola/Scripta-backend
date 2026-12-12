@@ -24,8 +24,9 @@ services:
       # IP/CIDR dei reverse proxy fidati (separati da virgola). Solo da questi
       # peer viene creduto l'header scelto sotto. Vuoto = mai.
       TRUSTED_PROXIES: "${TRUSTED_PROXIES:-}"
-      # Unico header di inoltro creduto: cf-connecting-ip (default quando
-      # TRUSTED_PROXIES è impostato), x-forwarded-for o none. Vuoto = default.
+      # Unico header di inoltro creduto: cf-connecting-ip, x-forwarded-for o
+      # none (default). Impostare cf-connecting-ip solo se l'ingress sovrascrive
+      # l'header (Cloudflare Tunnel); nginx/Caddy stock lo inoltrano dal client.
       TRUSTED_CLIENT_IP_HEADER: "${TRUSTED_CLIENT_IP_HEADER:-}"
       # Durata del token di accesso (formato Go, es. 1h, 720h). Vuoto = default
       # del server (1h). Il refresh token evita i re-login frequenti; logout e

@@ -674,6 +674,21 @@ func TestConfigRejectsInsecureDefaults(t *testing.T) {
 	}
 }
 
+func TestConfigDoesNotImplicitlyTrustForwardedHeader(t *testing.T) {
+	t.Setenv("JWT_SECRET", testSecret)
+	t.Setenv("ADMIN_USER", "admin")
+	t.Setenv("ADMIN_PASS", "una-password-lunga-e-casuale")
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
+	t.Setenv("TRUSTED_CLIENT_IP_HEADER", "")
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("configurazione valida rifiutata: %v", err)
+	}
+	if cfg.TrustedClientIPHeader != "none" {
+		t.Fatalf("header di inoltro creduto senza scelta esplicita: %q", cfg.TrustedClientIPHeader)
+	}
+}
+
 func TestForeignKeysSurviveConnectionRecycling(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fk.db")
 	conn, err := db.Open(path)

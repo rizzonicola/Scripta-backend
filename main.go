@@ -137,12 +137,15 @@ func loadConfig() (config, error) {
 		AccountCacheTTL:      db.DefaultAccountCacheTTL,
 	}
 
-	// Header di inoltro: scelta esplicita. Per compatibilità con le
-	// installazioni dietro Cloudflare, se TRUSTED_PROXIES è impostato e la
-	// variabile non lo è, si assume cf-connecting-ip; "none" lo disabilita.
+	// Header di inoltro: scelta esplicita, con default sicuro. Con
+	// TRUSTED_PROXIES impostato ma nessun header scelto non si crede a
+	// Cf-Connecting-IP: un proxy generico (nginx/Caddy stock) lo inoltra dal
+	// client e il rate limiter sarebbe aggirabile ruotando l'header.
+	// Cloudflare Tunnel, che lo sovrascrive, va abilitato esplicitamente con
+	// TRUSTED_CLIENT_IP_HEADER=cf-connecting-ip.
 	rawIPHeader := strings.ToLower(strings.TrimSpace(os.Getenv("TRUSTED_CLIENT_IP_HEADER")))
-	if rawIPHeader == "" && len(c.TrustedProxies) > 0 {
-		rawIPHeader = "cf-connecting-ip"
+	if rawIPHeader == "" {
+		rawIPHeader = "none"
 	}
 	switch rawIPHeader {
 	case "", "none", "cf-connecting-ip", "x-forwarded-for":
@@ -501,6 +504,10 @@ func main() {
 	if blobStore != nil {
 		stopAttachmentsMaintenance := startAttachmentsMaintenanceLoop(rootCtx, sqlDB, blobStore)
 		defer stopAttachmentsMaintenance()
+	}
+
+	if len(cfg.TrustedProxies) > 0 && cfg.TrustedClientIPHeader == "none" {
+		log.Printf("TRUSTED_PROXIES impostato senza header di inoltro creduto: il rate limit usa l'IP del peer; impostare cf-connecting-ip solo se l'ingress sovrascrive Cf-Connecting-IP")
 	}
 
 	// Timeout espliciti: senza di essi un client lento (slowloris) può

@@ -145,7 +145,7 @@ container is not OOM-killed by the rest of the heap. Measured (SCR-15): a
 | `GOMEMLIMIT` | *(unset)* | Soft heap limit read by the Go runtime. Set it to 80–90% of the container memory limit (e.g. `640MiB` with `mem_limit: 768m`); `SYNC_MEMORY_BUDGET_BYTES` bounds only the sync bodies, not the rest of the heap. |
 | `ACCOUNT_CACHE_TTL` | `5s` | In-process TTL for account status and server settings. Writes through the repositories invalidate immediately; `0` disables the cache (one DB read per authenticated request). |
 | `TRUSTED_PROXIES` | *(empty)* | Comma-separated IPs/CIDRs of trusted reverse proxies. Forwarding headers are honored only from these peers. |
-| `TRUSTED_CLIENT_IP_HEADER` | `cf-connecting-ip` when proxies are set, else empty | Single forwarding header trusted from proxies: `cf-connecting-ip`, `x-forwarded-for`, or `none`. Any other value blocks startup. |
+| `TRUSTED_CLIENT_IP_HEADER` | `none` | Single forwarding header trusted from `TRUSTED_PROXIES`: `cf-connecting-ip`, `x-forwarded-for`, or `none`. Set `cf-connecting-ip` only when the proxy overwrites it (Cloudflare Tunnel does); stock nginx/Caddy forward the client-supplied value. Any other value blocks startup. |
 | `TURSO_SYNC_URL` | *(empty)* | libSQL/Turso primary for embedded-replica mode (`libsql://`, `https://`, `wss://`; `http://`/`ws://` only for loopback). Empty = pure local database. |
 | `TURSO_AUTH_TOKEN` | *(empty)* | Auth token for `TURSO_SYNC_URL`. |
 | `TURSO_SYNC_INTERVAL` | `0` | Automatic replica sync interval (Go duration). `0` = sync only on open. |
@@ -563,6 +563,12 @@ When using a reverse proxy, allow request bodies of at least 16 MiB for blob
 PATCH requests and configure request/read timeouts accordingly. The default
 chunk recommendation is 4 MiB: each request stays well below the 100 MB body
 limit and the 100-second idle-response window documented for Cloudflare Free.
+Also set a hard global body limit at the ingress (for example nginx
+`client_max_body_size 128m;` or the equivalent WAF rule): Go 1.26.10 is
+affected by GO-2026-6859 in `net/http` `MaxBytesReader`, and the proxy limit is
+the documented mitigation until the toolchain can move to 1.26.11+.
+Cloudflare Tunnel needs `TRUSTED_CLIENT_IP_HEADER=cf-connecting-ip`; with
+nginx/Caddy, leave it at `none` unless the ingress overwrites the header.
 
 ## Security notes
 
