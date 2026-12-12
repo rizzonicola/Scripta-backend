@@ -19,7 +19,7 @@ import (
 // Implementazione volutamente senza dipendenze esterne (niente
 // golang.org/x/time/rate): un semplice token bucket per chiave.
 func RateLimit(ratePerSec, burst float64, ips *ClientIPResolver) func(http.Handler) http.Handler {
-	limiter := newKeyedRateLimiter(ratePerSec, burst, limiterStaleAfter(ratePerSec, burst))
+	limiter := newKeyedRateLimiter(ratePerSec, burst)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// ips == nil => nessun proxy fidato: si usa solo r.RemoteAddr
@@ -45,7 +45,7 @@ type UserRateLimiter struct {
 }
 
 func NewUserRateLimiter(ratePerSec, burst float64) *UserRateLimiter {
-	return &UserRateLimiter{limiter: newKeyedRateLimiter(ratePerSec, burst, limiterStaleAfter(ratePerSec, burst))}
+	return &UserRateLimiter{limiter: newKeyedRateLimiter(ratePerSec, burst)}
 }
 
 func (l *UserRateLimiter) Allow(userID string) bool {
@@ -96,13 +96,15 @@ type keyedRateLimiter struct {
 	nextPrune  time.Time
 }
 
-func newKeyedRateLimiter(ratePerSec, burst float64, staleAfter time.Duration) *keyedRateLimiter {
+// newKeyedRateLimiter deriva da sé il tempo di stale: un chiamante non può
+// più passarne uno incoerente con rate/burst.
+func newKeyedRateLimiter(ratePerSec, burst float64) *keyedRateLimiter {
 	now := time.Now()
 	return &keyedRateLimiter{
 		entries:    make(map[string]*rateLimitEntry),
 		ratePerSec: ratePerSec,
 		burst:      burst,
-		staleAfter: staleAfter,
+		staleAfter: limiterStaleAfter(ratePerSec, burst),
 		nextPrune:  now.Add(rateLimitPruneInterval),
 	}
 }

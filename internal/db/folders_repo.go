@@ -20,11 +20,15 @@ func NewFoldersRepo(d execer) *FoldersRepo {
 	return &FoldersRepo{db: d}
 }
 
+// folderColumns è la lista condivisa da Get e ListSyncedBetween: il CAST a
+// BLOB deve restare identico nelle due letture.
+const folderColumns = `id, user_id, CAST(name AS BLOB), parent_id, updated_at, synced_at, deleted_at`
+
 // Get recupera una cartella per (userID, id), inclusi i tombstone.
 func (r *FoldersRepo) Get(ctx context.Context, userID, id string) (*models.Folder, error) {
 	var f models.Folder
 	err := r.db.QueryRowContext(ctx,
-		`SELECT id, user_id, CAST(name AS BLOB), parent_id, updated_at, synced_at, deleted_at
+		`SELECT `+folderColumns+`
 		 FROM folders WHERE id = ? AND user_id = ?`,
 		id, userID,
 	).Scan(&f.ID, &f.UserID, &f.Name, &f.ParentID, &f.UpdatedAt, &f.SyncedAt, &f.DeletedAt)
@@ -86,13 +90,8 @@ func (r *FoldersRepo) ForceSet(ctx context.Context, userID, id string, updatedAt
 func (r *FoldersRepo) TombstoneSubtree(ctx context.Context, userID, rootID string, now int64) error {
 	_, err := r.db.ExecContext(ctx, `
 		UPDATE folders SET updated_at = ?, synced_at = ?, deleted_at = ?
-		WHERE user_id = ? AND deleted_at IS NULL AND id <> ? AND id IN (
-			WITH RECURSIVE sub(id) AS (
-				SELECT ?
-				UNION
-				SELECT f.id FROM folders f JOIN sub s ON f.user_id = ? AND f.parent_id = s.id
-			) SELECT id FROM sub
-		)`, now, now, now, userID, rootID, rootID, userID)
+		WHERE user_id = ? AND deleted_at IS NULL AND id <> ? AND id IN (`+folderSubtreeCTE+`)`,
+		now, now, now, userID, rootID, rootID, userID)
 	return err
 }
 
@@ -102,7 +101,7 @@ func (r *FoldersRepo) TombstoneSubtree(ctx context.Context, userID, rootID strin
 func (r *FoldersRepo) ListSyncedBetween(ctx context.Context, userID string, since, upTo int64, includeTombstones bool) ([]models.Folder, error) {
 	// CAST a BLOB come in NotesRepo.ListSyncedBetween: evita il time-sniffing
 	// di go-libsql sui valori TEXT (clona il valore a ogni formato fallito).
-	query := `SELECT id, user_id, CAST(name AS BLOB), parent_id, updated_at, synced_at, deleted_at
+	query := `SELECT ` + folderColumns + `
 		 FROM folders WHERE user_id = ? AND synced_at > ? AND synced_at <= ?`
 	if !includeTombstones {
 		query += ` AND deleted_at IS NULL`

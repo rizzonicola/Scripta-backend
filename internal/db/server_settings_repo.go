@@ -34,7 +34,16 @@ type ServerSettingsRepo struct {
 }
 
 func NewServerSettingsRepo(db *sql.DB) *ServerSettingsRepo {
-	return &ServerSettingsRepo{db: db, ttl: defaultAccountCacheTTL}
+	return &ServerSettingsRepo{db: db, ttl: DefaultAccountCacheTTL}
+}
+
+// SetCacheTTL imposta la durata della cache (0 = disattivata), come
+// UsersRepo.SetAccountCacheTTL: ACCOUNT_CACHE_TTL vale per entrambe.
+func (r *ServerSettingsRepo) SetCacheTTL(ttl time.Duration) {
+	r.mu.Lock()
+	r.ttl = ttl
+	r.entry = settingsEntry{}
+	r.mu.Unlock()
 }
 
 // Get legge le impostazioni globali. Se la riga mancasse (database molto

@@ -14,10 +14,10 @@ import (
 	"notes-server/internal/models"
 )
 
-// defaultAccountCacheTTL è la finestra della cache in-process dello stato
+// DefaultAccountCacheTTL è la finestra della cache in-process dello stato
 // account: le scritture dello stesso processo invalidano subito, il TTL copre
 // solo modifiche fatte da un'altra istanza sullo stesso database.
-const defaultAccountCacheTTL = 5 * time.Second
+const DefaultAccountCacheTTL = 5 * time.Second
 
 // accountCacheGeneration è globale: una scrittura su users (anche da un'altra
 // istanza di UsersRepo) invalida le entry di tutte le cache del processo.
@@ -49,7 +49,7 @@ type UsersRepo struct {
 func NewUsersRepo(db *sql.DB) *UsersRepo {
 	return &UsersRepo{
 		db:   db,
-		acct: &accountStatusCache{ttl: defaultAccountCacheTTL, m: make(map[string]accountEntry)},
+		acct: &accountStatusCache{ttl: DefaultAccountCacheTTL, m: make(map[string]accountEntry)},
 	}
 }
 
@@ -161,12 +161,16 @@ func escapeLike(s string) string {
 	return s
 }
 
+// userLookupColumns è la lista condivisa da GetByUsername e GetByID: il CAST
+// a BLOB deve restare identico nelle due letture.
+const userLookupColumns = `id, CAST(username AS BLOB), password_hash, password_version, created_at, blocked_at, rate_limit_exempt, storage_quota_bytes`
+
 // GetByUsername recupera un utente per username con confronto esatto
 // (usato dal login e dal controllo duplicati). "Mario" e "mario" sono due
 // account distinti: il case è parte dell'identità.
 func (r *UsersRepo) GetByUsername(ctx context.Context, username string) (*models.User, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT id, CAST(username AS BLOB), password_hash, password_version, created_at, blocked_at, rate_limit_exempt, storage_quota_bytes
+		`SELECT `+userLookupColumns+`
 		 FROM users WHERE username = ? COLLATE BINARY`, username,
 	)
 	u, err := scanUserRow(row)
@@ -179,7 +183,7 @@ func (r *UsersRepo) GetByUsername(ctx context.Context, username string) (*models
 // GetByID recupera un utente per ID.
 func (r *UsersRepo) GetByID(ctx context.Context, id string) (*models.User, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT id, CAST(username AS BLOB), password_hash, password_version, created_at, blocked_at, rate_limit_exempt, storage_quota_bytes
+		`SELECT `+userLookupColumns+`
 		 FROM users WHERE id = ?`, id,
 	)
 	u, err := scanUserRow(row)

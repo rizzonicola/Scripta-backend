@@ -7,7 +7,7 @@ import (
 )
 
 func BenchmarkPrune10k(b *testing.B) {
-	limiter := newKeyedRateLimiter(1, 1, time.Minute)
+	limiter := newKeyedRateLimiter(1, 1)
 	old := time.Now().Add(-2 * time.Minute)
 	for i := 0; i < maxRateLimitEntries; i++ {
 		limiter.entries[fmt.Sprintf("old-%d", i)] = &rateLimitEntry{tokens: 1, lastSeen: old}

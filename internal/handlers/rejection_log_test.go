@@ -37,3 +37,25 @@ func TestLogRejectedIsBounded(t *testing.T) {
 		t.Fatal("loggato un elemento oltre i primi 20")
 	}
 }
+
+// TestLogRejectedEscapesControlCharacters: un ID con a-capo non deve produrre
+// righe di log aggiuntive (log injection), ma restare una sola riga quotata.
+func TestLogRejectedEscapesControlCharacters(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	logRejected([]models.RejectedItem{{Kind: "note", ID: "evil\nfake: quota", Reason: "invalid_id"}}, "client-test")
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 { // 1 riepilogo + 1 dettaglio
+		t.Fatalf("righe di log = %d, attese 2: %q", len(lines), buf.String())
+	}
+	if strings.Contains(buf.String(), "evil\nfake") {
+		t.Fatalf("a-capo non escapato: %q", buf.String())
+	}
+	if !strings.Contains(buf.String(), `evil\nfake: quota`) {
+		t.Fatalf("ID quotato assente: %q", buf.String())
+	}
+}

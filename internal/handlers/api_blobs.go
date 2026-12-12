@@ -405,11 +405,12 @@ func (h *BlobHandler) patchUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if n == 0 {
-			writeChunkReadError(w, readErr)
+			writeChunkReadError(w)
 			return
 		}
 		// Lettura parziale con context vivo: conserva il progresso come
-		// prima, poi risponde 400 (o 507 se il disco è pieno).
+		// prima. Il readErr residuo produce 400; un ENOSPC della scrittura
+		// del blocco su disco produce 507.
 	}
 
 	releaseUser, ok := h.userLocks.acquire(r.Context(), userID)
@@ -492,7 +493,7 @@ func (h *BlobHandler) patchUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if readErr != nil {
-		writeChunkReadError(w, readErr)
+		writeChunkReadError(w)
 		return
 	}
 	newOffset := current + int64(n)
@@ -513,9 +514,16 @@ func (h *BlobHandler) patchUpload(w http.ResponseWriter, r *http.Request) {
 func (h *BlobHandler) finalizeUpload(ctx context.Context, w http.ResponseWriter, userID string, u *models.BlobUpload) {
 	// PATCH mantiene già i lock per utente e sessione: qui non vanno riacquisiti,
 	// altrimenti il lock keyed (non re-entrant) causerebbe un deadlock.
+	// Un errore a offset pieno rende la sessione inutilizzabile: se restasse
+	// aperta, il client la riprenderebbe sempre a size e non potrebbe più
+	// completare né ripartire. Si chiude, così il retry ricomincia da zero.
+	failStorage := func(err error) {
+		h.cleanupFailedUpload(u.ID)
+		writeBlobStorageError(w, err)
+	}
 	part, err := h.Store.OpenPartForRead(u.ID)
 	if err != nil {
-		writeBlobStorageError(w, err)
+		failStorage(err)
 		return
 	}
 	hash := sha256.New()
@@ -523,9 +531,9 @@ func (h *BlobHandler) finalizeUpload(ctx context.Context, w http.ResponseWriter,
 	closeErr := part.Close()
 	if hashErr != nil || closeErr != nil {
 		if hashErr != nil {
-			writeBlobStorageError(w, hashErr)
+			failStorage(hashErr)
 		} else {
-			writeBlobStorageError(w, closeErr)
+			failStorage(closeErr)
 		}
 		return
 	}
@@ -538,14 +546,14 @@ func (h *BlobHandler) finalizeUpload(ctx context.Context, w http.ResponseWriter,
 
 	part, err = h.Store.OpenPartForRead(u.ID)
 	if err != nil {
-		writeBlobStorageError(w, err)
+		failStorage(err)
 		return
 	}
 	head := make([]byte, 1024)
 	n, readErr := io.ReadFull(part, head)
 	_ = part.Close()
 	if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
-		writeBlobStorageError(w, readErr)
+		failStorage(readErr)
 		return
 	}
 	mime := blobs.DetectMIME(head[:n])
@@ -558,6 +566,7 @@ func (h *BlobHandler) finalizeUpload(ctx context.Context, w http.ResponseWriter,
 	if status, ok := middleware.AccountStatusFromContext(ctx); ok && status.StorageQuotaBytes > 0 {
 		usage, err := db.NewStorageRepo(h.SQLDB).Usage(ctx, userID)
 		if err != nil {
+			h.cleanupFailedUpload(u.ID)
 			httpx.WriteError(w, http.StatusInternalServerError, "errore calcolo spazio occupato")
 			return
 		}
@@ -570,7 +579,7 @@ func (h *BlobHandler) finalizeUpload(ctx context.Context, w http.ResponseWriter,
 
 	created, err := h.Store.Publish(u.ID, userID, u.SHA256)
 	if err != nil {
-		writeBlobStorageError(w, err)
+		failStorage(err)
 		return
 	}
 	cleanupPublished := func() {
@@ -759,11 +768,9 @@ func attachmentContentDisposition(name string) string {
 }
 
 // writeChunkReadError mantiene la risposta storica per un blocco incompleto.
-func writeChunkReadError(w http.ResponseWriter, err error) {
-	if isNoSpaceError(err) {
-		httpx.WriteErrorCode(w, http.StatusInsufficientStorage, "spazio disco insufficiente", "insufficient_storage")
-		return
-	}
+// Il body HTTP non può fallire con ENOSPC: il 507 è riservato alla scrittura
+// su disco, mappata dove avviene.
+func writeChunkReadError(w http.ResponseWriter) {
 	httpx.WriteErrorCode(w, http.StatusBadRequest, "blocco upload incompleto", "invalid_request")
 }
 

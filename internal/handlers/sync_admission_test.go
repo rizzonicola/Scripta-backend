@@ -47,6 +47,25 @@ func TestSyncAdmissionWeightsByBodySize(t *testing.T) {
 	probe.Release()
 }
 
+func TestSyncAdmissionReleaseUsesAdmittedBudget(t *testing.T) {
+	oldBudget := newByteBudget(1000)
+	h := &SyncHandler{syncBudget: oldBudget}
+	a, res := h.admitSync(context.Background(), "u1", 400)
+	if res != admissionGranted {
+		t.Fatalf("admission: %d", res)
+	}
+
+	// Sostituire il budget non deve far addebitare il rilascio al nuovo.
+	h.SetSyncMemoryBudget(2000)
+	a.Release()
+	if oldBudget.used != 0 {
+		t.Fatalf("budget acquisito non rilasciato: used=%d", oldBudget.used)
+	}
+	if h.syncBudget.used != 0 {
+		t.Fatalf("rilascio addebitato al budget sbagliato: used=%d", h.syncBudget.used)
+	}
+}
+
 func TestSyncReturns503WhenMemoryBudgetSaturated(t *testing.T) {
 	oldWait := syncBudgetWait
 	syncBudgetWait = 50 * time.Millisecond

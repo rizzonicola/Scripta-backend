@@ -38,6 +38,10 @@ services:
       # Tetto del body di POST /api/v1/sync in byte (default 64 MiB). Senza
       # questa variabile il valore non è configurabile da compose.
       SYNC_MAX_BODY_BYTES: "${SYNC_MAX_BODY_BYTES:-}"
+      # Budget di memoria per i body sync in volo (default 192 MiB).
+      SYNC_MEMORY_BUDGET_BYTES: "${SYNC_MEMORY_BUDGET_BYTES:-}"
+      # TTL della cache in-process di account e server settings (default 5s).
+      ACCOUNT_CACHE_TTL: "${ACCOUNT_CACHE_TTL:-}"
       # Limite soft dell'heap Go (es. 640MiB). Va impostato all'80-90% del
       # limite di memoria del container; senza `mem_limit` il default del
       # runtime (nessun limite) lascia il container esposto all'OOM-kill.

@@ -31,6 +31,10 @@ func NewNotesRepo(d execer) *NotesRepo {
 	return &NotesRepo{db: d}
 }
 
+// noteColumns è la lista condivisa da Get e ListSyncedBetween: il CAST a BLOB
+// deve restare identico nelle due letture (vedi ListSyncedBetween).
+const noteColumns = `id, user_id, CAST(title AS BLOB), CAST(content AS BLOB), folder_id, is_favorite, is_pinned, order_index, created_at, updated_at, synced_at, deleted_at`
+
 // Get recupera una nota per (userID, id), inclusi i tombstone (deleted_at
 // valorizzato). Restituisce (nil, nil) se non esiste o appartiene a un altro
 // utente.
@@ -39,7 +43,7 @@ func (r *NotesRepo) Get(ctx context.Context, userID, id string) (*models.Note, e
 	// CAST a BLOB come nel pull: evita il time-sniffing di go-libsql, che
 	// riformatta un testo simile a una data (SCR-15).
 	err := r.db.QueryRowContext(ctx,
-		`SELECT id, user_id, CAST(title AS BLOB), CAST(content AS BLOB), folder_id, is_favorite, is_pinned, order_index, created_at, updated_at, synced_at, deleted_at
+		`SELECT `+noteColumns+`
 		 FROM notes WHERE id = ? AND user_id = ?`,
 		id, userID,
 	).Scan(&n.ID, &n.UserID, &n.Title, &n.Content, &n.FolderID, &n.IsFavorite, &n.IsPinned, &n.OrderIndex, &n.CreatedAt, &n.UpdatedAt, &n.SyncedAt, &n.DeletedAt)
@@ -103,38 +107,17 @@ func (r *NotesRepo) UpsertLWW(ctx context.Context, n *models.Note) (bool, error)
 	return nRows > 0, nil
 }
 
-// ForceSet sovrascrive incondizionatamente una nota (usata dalla cascade
-// soft-delete: quando una cartella viene cancellata, le note al suo interno
-// devono risultare cancellate indipendentemente dal loro updated_at
-// precedente, perché la cancellazione della cartella padre è per definizione
-// l'evento più recente che le riguarda).
-func (r *NotesRepo) ForceSet(ctx context.Context, userID, id string, updatedAt, syncedAt, deletedAt int64) error {
-	// Un tombstone non ha bisogno del testo: azzerarlo libera subito la quota
-	// (il contenuto non è più servito a nessun client) e impedisce di
-	// conservare dati fuori dal conteggio dello spazio.
-	_, err := r.db.ExecContext(ctx,
-		`UPDATE notes SET title = '', content = '', updated_at = ?, synced_at = ?, deleted_at = ? WHERE id = ? AND user_id = ?`,
-		updatedAt, syncedAt, deletedAt, id, userID,
-	)
-	return err
-}
-
 // TombstoneSubtree cancella con un solo statement tutte le note attive nella
 // cartella root e in tutti i suoi discendenti, compresi quelli sotto cartelle
 // già cancellate (la vecchia visita in ampiezza li attraversava comunque).
 // UNION (non UNION ALL) rende la CTE terminante anche con cicli storici.
-// updated_at = synced_at = deleted_at = now e testo azzerato: stessa semantica
-// di ForceSet, applicata però in blocco.
+// updated_at = synced_at = deleted_at = now e testo azzerato: la stessa
+// semantica della cancellazione forzata, applicata in blocco.
 func (r *NotesRepo) TombstoneSubtree(ctx context.Context, userID, rootID string, now int64) error {
 	_, err := r.db.ExecContext(ctx, `
 		UPDATE notes SET title = '', content = '', updated_at = ?, synced_at = ?, deleted_at = ?
-		WHERE user_id = ? AND deleted_at IS NULL AND folder_id IN (
-			WITH RECURSIVE sub(id) AS (
-				SELECT ?
-				UNION
-				SELECT f.id FROM folders f JOIN sub s ON f.user_id = ? AND f.parent_id = s.id
-			) SELECT id FROM sub
-		)`, now, now, now, userID, rootID, userID)
+		WHERE user_id = ? AND deleted_at IS NULL AND folder_id IN (`+folderSubtreeCTE+`)`,
+		now, now, now, userID, rootID, userID)
 	return err
 }
 
@@ -157,7 +140,7 @@ func (r *NotesRepo) ListSyncedBetween(ctx context.Context, userID string, since,
 	// tornava trasformato in RFC3339 (es. "2026-12-11" -> "2026-12-11T00:00:00Z").
 	// Da BLOB il driver restituisce i byte senza sniffing: database/sql li
 	// converte in string senza modifiche.
-	query := `SELECT id, user_id, CAST(title AS BLOB), CAST(content AS BLOB), folder_id, is_favorite, is_pinned, order_index, created_at, updated_at, synced_at, deleted_at
+	query := `SELECT ` + noteColumns + `
 		 FROM notes WHERE user_id = ? AND synced_at > ? AND synced_at <= ?`
 	if !includeTombstones {
 		query += ` AND deleted_at IS NULL`

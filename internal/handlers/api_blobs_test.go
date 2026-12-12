@@ -147,6 +147,41 @@ func TestBlobHandlerRecreatesMissingPartAtOffsetZero(t *testing.T) {
 	_ = finalFile.Close()
 }
 
+func TestFinalizeStorageFailureClearsWedgedUpload(t *testing.T) {
+	f := newBlobHandlerFixture(t)
+	id, err := blobs.NewUploadID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	u := &models.BlobUpload{
+		ID:        id,
+		UserID:    f.userID,
+		SHA256:    blobSHA([]byte("contenuto")),
+		SizeBytes: int64(len("contenuto")),
+		CreatedAt: now,
+		UpdatedAt: now,
+		ExpiresAt: now + 3600,
+	}
+	if err := db.NewBlobsRepo(f.db).CreateUpload(f.ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	// Nessun file parziale: la finalizzazione fallisce e la sessione, già a
+	// offset pieno, non deve restare aperta a bloccare i retry del client.
+	rr := httptest.NewRecorder()
+	f.h.finalizeUpload(f.ctx, rr, f.userID, u)
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("finalize senza parziale: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	stored, err := db.NewBlobsRepo(f.db).GetUpload(f.ctx, f.userID, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored != nil {
+		t.Fatalf("sessione ancora aperta dopo errore di finalizzazione: %+v", stored)
+	}
+}
+
 func TestBlobUploadUnsupportedMethodReturns405BeforeRateLimit(t *testing.T) {
 	f := newBlobHandlerFixture(t)
 	f.h.UserLimiter = rejectingBlobLimiter{}

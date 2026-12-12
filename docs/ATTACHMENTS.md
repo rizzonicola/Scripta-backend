@@ -95,7 +95,7 @@ Funzione disattivata: `404 {"error":"...","code":"attachments_disabled"}` (vale 
 ### 3.3 Semantica server (dentro la stessa transazione di sync)
 1. **Push** – upsert condizionale LWW per riga (`excluded.updated_at >= attachments.updated_at`), come `NotesRepo.UpsertLWW`. Se il client perde il LWW, la versione vincente viene ri-consegnata nella pull (`TouchSynced`).
 2. **Controllo blob** – per le righe **attive** il server verifica che esista `(user_id, sha256)` nella tabella `blobs` con `size_bytes` e `mime` coerenti; altrimenti rifiuta la riga con motivo `blob_missing` (o `invalid_mime`/`invalid_size`). Per i **tombstone** non si controlla il blob.
-3. **Cascata** – la cancellazione di una cartella mette in tombstone anche gli allegati attivi nel sottoalbero (come per le note: `ForceSet`).
+3. **Cascata** – la cancellazione di una cartella mette in tombstone anche gli allegati attivi nel sottoalbero (come per le note: `TombstoneSubtree`).
 4. **Rilascio blob** – per ogni `sha256` messo in tombstone nel batch (o dalla cascata), se non resta nessuna riga **attiva** dello stesso utente che lo referenzia, la riga `blobs` viene eliminata **nella stessa transazione** (spazio/quota liberati subito); il file su disco viene rimosso dopo il commit (best-effort; lo spazzino lo recupera comunque).
 5. **Pull** – gli allegati con `synced_at ∈ (last_synced_at, server_time]` (tombstone inclusi solo se `since > 0`; con `full_resync` solo attivi). Risposta ordinata per `synced_at ASC, id ASC`.
 6. **Quota** – vedi §6.

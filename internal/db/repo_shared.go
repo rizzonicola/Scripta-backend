@@ -2,6 +2,14 @@ package db
 
 import "context"
 
+// folderSubtreeCTE seleziona root e tutti i suoi discendenti. UNION (non
+// UNION ALL) termina anche con cicli storici. Parametri: rootID, userID.
+const folderSubtreeCTE = `WITH RECURSIVE sub(id) AS (
+			SELECT ?
+			UNION
+			SELECT f.id FROM folders f JOIN sub s ON f.user_id = ? AND f.parent_id = s.id
+		) SELECT id FROM sub`
+
 // purgeBatchSize è quanti tombstone cancellare per transazione. Un unico
 // DELETE sull'intero arretrato terrebbe l'unica connessione (e il lock di
 // scrittura) per minuti, bloccando l'API; a lotti la connessione torna al

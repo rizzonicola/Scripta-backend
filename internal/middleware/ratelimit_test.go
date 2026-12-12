@@ -26,7 +26,7 @@ func TestLimiterStaleAfterIsDerivedFromRefillTime(t *testing.T) {
 }
 
 func TestKeyedRateLimiterFullAdmitsNewKeyAfterPrune(t *testing.T) {
-	limiter := newKeyedRateLimiter(1, 1, time.Minute)
+	limiter := newKeyedRateLimiter(1, 1)
 	old := time.Now().Add(-2 * time.Minute)
 	limiter.mu.Lock()
 	for i := 0; i < maxRateLimitEntries; i++ {
@@ -48,7 +48,7 @@ func TestKeyedRateLimiterFullAdmitsNewKeyAfterPrune(t *testing.T) {
 }
 
 func TestKeyedRateLimiterConsumesBurstAndSeparatesKeys(t *testing.T) {
-	limiter := newKeyedRateLimiter(0, 1, time.Hour)
+	limiter := newKeyedRateLimiter(0, 1)
 	if !limiter.allow("a") {
 		t.Fatal("il primo token del burst deve essere disponibile")
 	}
@@ -61,7 +61,7 @@ func TestKeyedRateLimiterConsumesBurstAndSeparatesKeys(t *testing.T) {
 }
 
 func TestKeyedRateLimiterPrunesStaleEntriesOnDemand(t *testing.T) {
-	limiter := newKeyedRateLimiter(1, 1, time.Minute)
+	limiter := newKeyedRateLimiter(1, 1)
 	limiter.mu.Lock()
 	limiter.entries["stale"] = &rateLimitEntry{tokens: 1, lastSeen: time.Now().Add(-2 * time.Minute)}
 	limiter.nextPrune = time.Now().Add(-time.Second)
@@ -79,7 +79,7 @@ func TestKeyedRateLimiterPrunesStaleEntriesOnDemand(t *testing.T) {
 }
 
 func TestKeyedRateLimiterBoundsKeyCardinality(t *testing.T) {
-	limiter := newKeyedRateLimiter(1, 1, time.Hour)
+	limiter := newKeyedRateLimiter(1, 1)
 	now := time.Now()
 	limiter.mu.Lock()
 	for i := 0; i < maxRateLimitEntries; i++ {
@@ -99,7 +99,7 @@ func TestKeyedRateLimiterBoundsKeyCardinality(t *testing.T) {
 }
 
 func TestKeyedRateLimiterDoesNotPruneAtCapBeforeInterval(t *testing.T) {
-	limiter := newKeyedRateLimiter(1, 1, time.Minute)
+	limiter := newKeyedRateLimiter(1, 1)
 	now := time.Now()
 	limiter.mu.Lock()
 	for i := 0; i < maxRateLimitEntries-1; i++ {
@@ -120,7 +120,7 @@ func TestKeyedRateLimiterDoesNotPruneAtCapBeforeInterval(t *testing.T) {
 }
 
 func TestKeyedRateLimiterConcurrentAccessStaysBounded(t *testing.T) {
-	limiter := newKeyedRateLimiter(2, 5, time.Minute)
+	limiter := newKeyedRateLimiter(2, 5)
 	var wg sync.WaitGroup
 	for worker := 0; worker < 64; worker++ {
 		wg.Add(1)

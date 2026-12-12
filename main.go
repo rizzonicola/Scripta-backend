@@ -134,7 +134,7 @@ func loadConfig() (config, error) {
 		AttachmentMaxBytes:   defaultAttachmentMaxBytes,
 		AttachmentChunkBytes: defaultAttachmentChunkBytes,
 		SyncMemoryBudget:     handlers.DefaultSyncMemoryBudgetBytes,
-		AccountCacheTTL:      5 * time.Second,
+		AccountCacheTTL:      db.DefaultAccountCacheTTL,
 	}
 
 	// Header di inoltro: scelta esplicita. Per compatibilità con le
@@ -303,15 +303,11 @@ func newBlobStore(cfg config) *blobs.Store {
 }
 
 func buildRouter(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions *auth.AdminSessionManager) (http.Handler, error) {
-	return buildRouterWithStore(cfg, sqlDB, tm, adminSessions, newBlobStore(cfg))
-}
-
-func buildRouterWithStore(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions *auth.AdminSessionManager, store *blobs.Store) (http.Handler, error) {
-	handler, _, err := buildRouterWithAdminHandler(cfg, sqlDB, tm, adminSessions, store)
+	handler, _, err := buildRouterWithAdminHandler(cfg, sqlDB, tm, adminSessions, newBlobStore(cfg))
 	return handler, err
 }
 
-// buildRouterWithAdminHandler è buildRouterWithStore più il riferimento
+// buildRouterWithAdminHandler è buildRouter più il riferimento
 // all'AdminHandler: main deve poter attendere le pulizie file avviate da
 // DeleteUser prima di uscire.
 func buildRouterWithAdminHandler(cfg config, sqlDB *sql.DB, tm *auth.TokenManager, adminSessions *auth.AdminSessionManager, store *blobs.Store) (http.Handler, *handlers.AdminHandler, error) {
@@ -320,6 +316,7 @@ func buildRouterWithAdminHandler(cfg config, sqlDB *sql.DB, tm *auth.TokenManage
 	notesRepo := db.NewNotesRepo(sqlDB)
 	settingsRepo := db.NewSettingsRepo(sqlDB)
 	serverSettingsRepo := db.NewServerSettingsRepo(sqlDB)
+	serverSettingsRepo.SetCacheTTL(cfg.AccountCacheTTL)
 	refreshTokensRepo := db.NewRefreshTokensRepo(sqlDB)
 
 	adminHandler, err := handlers.NewAdminHandler(usersRepo, tm, refreshTokensRepo, adminSessions, serverSettingsRepo, cfg.AdminUser, cfg.AdminPass, templatesFS)

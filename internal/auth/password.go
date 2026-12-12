@@ -93,20 +93,8 @@ func HashPassword(plain string) (string, error) {
 	return hash, err
 }
 
-// CheckPassword verifica una password in chiaro contro l'hash bcrypt salvato.
-// Acquisisce il gate; per il login usare CheckPasswordHeld dentro
-// UsePasswordSlot, che acquisisce il gate PRIMA della query utente.
-func CheckPassword(hash, plain string) bool {
-	ok := false
-	_ = UsePasswordSlot(context.Background(), func() error {
-		ok = CheckPasswordHeld(hash, plain)
-		return nil
-	})
-	return ok
-}
-
-// CheckPasswordHeld è CheckPassword senza acquisizione: il chiamante deve
-// già tenere uno slot (UsePasswordSlot).
+// CheckPasswordHeld verifica l'hash senza acquisire il gate: il chiamante
+// deve già tenere uno slot (UsePasswordSlot).
 func CheckPasswordHeld(hash, plain string) bool {
 	if len(plain) > MaxPasswordBytes {
 		return false

@@ -16,11 +16,15 @@ func NewAttachmentsRepo(d execer) *AttachmentsRepo {
 	return &AttachmentsRepo{db: d}
 }
 
+// attachmentColumns è la lista condivisa da Get e ListSyncedBetween: il CAST
+// a BLOB deve restare identico nelle due letture.
+const attachmentColumns = `id, user_id, CAST(name AS BLOB), folder_id, kind, mime, size_bytes, sha256, is_favorite, is_pinned, created_at, updated_at, synced_at, deleted_at`
+
 // Get recupera una riga per utente, inclusi i tombstone.
 func (r *AttachmentsRepo) Get(ctx context.Context, userID, id string) (*models.Attachment, error) {
 	var a models.Attachment
 	err := r.db.QueryRowContext(ctx,
-		`SELECT id, user_id, CAST(name AS BLOB), folder_id, kind, mime, size_bytes, sha256, is_favorite, is_pinned, created_at, updated_at, synced_at, deleted_at
+		`SELECT `+attachmentColumns+`
 		 FROM attachments WHERE user_id = ? AND id = ?`, userID, id,
 	).Scan(&a.ID, &a.UserID, &a.Name, &a.FolderID, &a.Kind, &a.Mime, &a.SizeBytes, &a.SHA256,
 		&a.IsFavorite, &a.IsPinned, &a.CreatedAt, &a.UpdatedAt, &a.SyncedAt, &a.DeletedAt)
@@ -81,7 +85,7 @@ func (r *AttachmentsRepo) TouchSynced(ctx context.Context, userID, id string, sy
 func (r *AttachmentsRepo) ListSyncedBetween(ctx context.Context, userID string, since, upTo int64, includeTombstones bool) ([]models.Attachment, error) {
 	// CAST a BLOB per name (testo scelto dall'utente): vedi
 	// NotesRepo.ListSyncedBetween sul time-sniffing di go-libsql.
-	query := `SELECT id, user_id, CAST(name AS BLOB), folder_id, kind, mime, size_bytes, sha256, is_favorite, is_pinned, created_at, updated_at, synced_at, deleted_at
+	query := `SELECT ` + attachmentColumns + `
 		FROM attachments WHERE user_id = ? AND synced_at > ? AND synced_at <= ?`
 	if !includeTombstones {
 		query += ` AND deleted_at IS NULL`

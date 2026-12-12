@@ -194,17 +194,16 @@ func (s *userLockSet) dropRef(key string, e *userLockEntry) {
 // va chiamata PRIMA di scrivere la risposta, così un client lento non
 // trattiene risorse.
 type syncAdmission struct {
-	h        *SyncHandler
 	release  func()
-	memHeld  bool
+	budget   *byteBudget // lo stesso acquisito: il rilascio non deve rileggerlo
 	memBytes int64
 	once     sync.Once
 }
 
 func (a *syncAdmission) Release() {
 	a.once.Do(func() {
-		if a.memHeld {
-			a.h.syncBudget.release(a.memBytes)
+		if a.budget != nil {
+			a.budget.release(a.memBytes)
 		}
 		a.release()
 	})
@@ -223,22 +222,23 @@ func (h *SyncHandler) admitSync(ctx context.Context, userID string, weight int64
 	if !ok {
 		return nil, admissionCanceled
 	}
-	a := &syncAdmission{h: h, release: release}
-	if h.syncBudget == nil {
+	a := &syncAdmission{release: release}
+	budget := h.syncBudget
+	if budget == nil {
 		return a, admissionGranted
 	}
 	// Il gate per-utente è acquisito PRIMA del budget: una seconda richiesta
 	// dello stesso utente aspetta senza occupare memoria.
 	bctx, cancel := context.WithTimeout(ctx, syncBudgetWait)
 	defer cancel()
-	if !h.syncBudget.acquire(bctx, weight) {
+	if !budget.acquire(bctx, weight) {
 		a.Release()
 		if ctx.Err() != nil {
 			return nil, admissionCanceled
 		}
 		return nil, admissionBusy
 	}
-	a.memHeld = true
+	a.budget = budget
 	a.memBytes = weight
 	return a, admissionGranted
 }
@@ -575,6 +575,37 @@ func (h *SyncHandler) ResetOrdering(w http.ResponseWriter, r *http.Request) {
 
 var errBatchTooLarge = errors.New("troppi elementi nel batch")
 
+// syncBatchDecoder possiede il conteggio del batch mentre gli array vengono
+// decodificati in streaming. I conteggi per campo servono alla semantica
+// last-wins delle chiavi duplicate: il totale sostituisce il conteggio
+// precedente dello stesso campo, non lo somma.
+type syncBatchDecoder struct {
+	dec         *json.Decoder
+	w           http.ResponseWriter
+	total       int
+	folders     int
+	notes       int
+	attachments int
+}
+
+// decodeSyncArrayField decodifica un array e aggiorna il totale. Se la
+// risposta d'errore è già stata scritta restituisce ok=false: il 413 sul
+// totale ha la precedenza sull'errore di forma, come nel preflight storico.
+func decodeSyncArrayField[T any](d *syncBatchDecoder, dst *[]T, seen *int) (present, ok bool) {
+	n, present, err := decodeSyncArray(d.dec, dst)
+	d.total += n - *seen
+	*seen = n
+	if d.total > maxBatchSize {
+		writeSyncDecodeError(d.w, errBatchTooLarge)
+		return present, false
+	}
+	if err != nil {
+		writeSyncDecodeError(d.w, err)
+		return present, false
+	}
+	return present, true
+}
+
 // decodeSyncRequest legge il body in UNA passata streaming: gli array vengono
 // decodificati direttamente nei DTO e contati mentre scorrono. Il vecchio
 // decoder copiava ogni array in RawMessage, lo rileggeva con Token() (che
@@ -603,8 +634,7 @@ func decodeSyncRequest(w http.ResponseWriter, r *http.Request, maxBytes int64) (
 	}
 
 	req := &models.SyncRequest{}
-	var counts [3]int
-	total := 0
+	d := &syncBatchDecoder{dec: dec, w: w}
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -625,42 +655,19 @@ func decodeSyncRequest(w http.ResponseWriter, r *http.Request, maxBytes int64) (
 				return nil, false
 			}
 		case "folders":
-			n, _, err := decodeSyncArray(dec, &req.Folders)
-			total += n - counts[0]
-			counts[0] = n
-			if total > maxBatchSize {
-				writeSyncDecodeError(w, errBatchTooLarge)
-				return nil, false
-			}
-			if err != nil {
-				writeSyncDecodeError(w, err)
+			if _, ok := decodeSyncArrayField(d, &req.Folders, &d.folders); !ok {
 				return nil, false
 			}
 		case "notes":
-			n, _, err := decodeSyncArray(dec, &req.Notes)
-			total += n - counts[1]
-			counts[1] = n
-			if total > maxBatchSize {
-				writeSyncDecodeError(w, errBatchTooLarge)
-				return nil, false
-			}
-			if err != nil {
-				writeSyncDecodeError(w, err)
+			if _, ok := decodeSyncArrayField(d, &req.Notes, &d.notes); !ok {
 				return nil, false
 			}
 		case "attachments":
-			n, present, err := decodeSyncArray(dec, &req.Attachments)
+			present, ok := decodeSyncArrayField(d, &req.Attachments, &d.attachments)
+			if !ok {
+				return nil, false
+			}
 			req.AttachmentsOptIn = present
-			total += n - counts[2]
-			counts[2] = n
-			if total > maxBatchSize {
-				writeSyncDecodeError(w, errBatchTooLarge)
-				return nil, false
-			}
-			if err != nil {
-				writeSyncDecodeError(w, err)
-				return nil, false
-			}
 		case "ordering":
 			var raw json.RawMessage
 			if err := dec.Decode(&raw); err != nil {
@@ -857,7 +864,8 @@ func logRejected(rejected []models.RejectedItem, client string) {
 		if i == 20 {
 			break
 		}
-		log.Printf("sync: elemento rifiutato %s %s: %s", item.Kind, truncateForLog(item.ID), item.Reason)
+		// %q: un ID può contenere a-capo o escape e falsare le righe di log.
+		log.Printf("sync: elemento rifiutato %s %q: %s", item.Kind, truncateForLog(item.ID), item.Reason)
 	}
 }
 
@@ -1542,9 +1550,10 @@ func truncateForLog(s string) string {
 // timestamp "now" per tutte le entità toccate. La propagazione è set-based
 // (due statement, CTE ricorsiva): la vecchia visita in ampiezza faceva una
 // SELECT e una UPDATE per ogni nota, migliaia di statement dentro la
-// transazione di scrittura. La semantica è quella di ForceSet: la
-// cancellazione del genitore precede sempre lo stato precedente dei figli,
-// a prescindere dal loro updated_at, perché è un evento strutturale.
+// transazione di scrittura. La semantica è quella della cancellazione
+// forzata: la cancellazione del genitore precede sempre lo stato precedente
+// dei figli, a prescindere dal loro updated_at, perché è un evento
+// strutturale.
 func cascadeSoftDeleteFolder(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.NotesRepo, userID, rootFolderID string, now int64) error {
 	if err := notesTx.TombstoneSubtree(ctx, userID, rootFolderID, now); err != nil {
 		return err
