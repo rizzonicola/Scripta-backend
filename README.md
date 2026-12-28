@@ -33,7 +33,7 @@ are stored separately under `BLOB_DIR` with user-scoped SHA-256 paths.
 the documented commands all pin **1.27.5**. The pin keeps builds reproducible
 and on a supported release line with current standard-library security fixes.
 The official `go-libsql` prebuilt archive was verified to link and pass the
-test suite with this toolchain (the previous 1.26.12 pin reached end of life
+test suite with this toolchain (the previous 1.26.12 pin reaches end of life
 with Go 1.28).
 
 CI runs `govulncheck` without an allowlist: any reachable vulnerability fails
@@ -45,7 +45,7 @@ the build.
 notes-server/
 ├── main.go                          # entrypoint, config, routing, maintenance loops
 ├── go.mod / go.sum
-├── Dockerfile                       # multi-stage Debian bookworm, CGO_ENABLED=1
+├── Dockerfile                       # multi-stage Debian trixie, CGO_ENABLED=1
 ├── docker-compose.yml
 ├── internal/
 │   ├── auth/                        # JWT, refresh tokens, bcrypt, admin sessions
