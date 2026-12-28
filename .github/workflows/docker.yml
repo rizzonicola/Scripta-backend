@@ -12,6 +12,7 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -20,7 +21,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          # go.mod dichiara `go 1.26` e richiede il toolchain 1.26.12: la patch
+          # go.mod dichiara `go 1.26.0` e richiede il toolchain 1.26.12: la patch
           # include le correzioni stdlib segnalate da govulncheck. Il pin
           # esplicito rende la CI riproducibile.
           go-version: '1.26.12'
@@ -55,6 +56,7 @@ jobs:
   build-and-push:
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
