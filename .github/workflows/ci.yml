@@ -19,16 +19,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # Versione esatta allineata a go.mod e al builder Docker.
-          # 1.26.12 include le correzioni stdlib segnalate da govulncheck
-          # (GO-2026-6859, GO-2026-7037, GO-2026-7039, GO-2026-7052).
-          go-version: '1.26.12'
+          # 1.27.5: linea supportata, correzioni stdlib correnti.
+          go-version: '1.27.5'
           cache: true
 
       # go-libsql è un binding CGO: gcc è già presente su ubuntu-latest.
@@ -56,7 +55,7 @@ jobs:
 
       - name: Vulnerability scan
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           set +e
           govulncheck -json ./... > govulncheck.json
           status=$?
