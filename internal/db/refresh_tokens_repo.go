@@ -132,21 +132,24 @@ func (r *RefreshTokensRepo) RevokeAllForUser(ctx context.Context, userID string,
 // PurgeExpired elimina i refresh token scaduti: non possono più essere usati
 // e, passata la scadenza, non servono nemmeno per il rilevamento del riuso.
 func (r *RefreshTokensRepo) PurgeExpired(ctx context.Context, now time.Time) error {
-	_, err := r.db.ExecContext(ctx, `DELETE FROM refresh_tokens WHERE expires_at <= ?`, now.UnixMilli())
-	return err
+	return deleteBatched(ctx, r.db, "refresh_tokens", "expires_at <= ?", now.UnixMilli())
 }
 
 // RefreshTokenRevokedRetention è per quanto tempo si conserva un refresh token
 // già ruotato/revocato per il rilevamento del riuso. Oltre questa finestra la
 // riga viene potata: un riuso molto vecchio non revoca più la famiglia, ma la
 // crescita della tabella resta limitata anche con rotazioni frequenti.
-const RefreshTokenRevokedRetention = 7 * 24 * time.Hour
+//
+// 30 giorni, allineata alle revoche JWT per utente (UserRevocationRetention)
+// e alla retention dei tombstone: con 7 giorni un dispositivo rimasto offline
+// più a lungo che ripresentava il token ruotato non faceva più scattare la
+// revoca della famiglia. Il tradeoff è solo storage: una riga piccola (hash +
+// metadati) per rotazione per dispositivo, conservata ~4x più a lungo.
+const RefreshTokenRevokedRetention = 30 * 24 * time.Hour
 
 // PurgeRevoked elimina i refresh token revocati da più di retention. I token
 // scaduti sono già coperti da PurgeExpired.
 func (r *RefreshTokensRepo) PurgeRevoked(ctx context.Context, now time.Time, retention time.Duration) error {
-	_, err := r.db.ExecContext(ctx,
-		`DELETE FROM refresh_tokens WHERE revoked_at IS NOT NULL AND revoked_at < ?`,
-		now.Add(-retention).UnixMilli())
-	return err
+	return deleteBatched(ctx, r.db, "refresh_tokens",
+		"revoked_at IS NOT NULL AND revoked_at < ?", now.Add(-retention).UnixMilli())
 }

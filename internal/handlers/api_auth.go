@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -35,6 +37,41 @@ import (
 // monte (vedi main.go).
 const minLoginResponseTime = 100 * time.Millisecond
 
+// sanitizeLogField rende un valore da input sicuro per una riga di log:
+// niente newline/controlli (log injection) e lunghezza limitata. Usato con
+// %q nei log di audit; mai per password o token, che non vengono loggati.
+func sanitizeLogField(v string) string {
+	v = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, v)
+	if utf8.RuneCountInString(v) > 128 {
+		v = string([]rune(v)[:128])
+	}
+	return v
+}
+
+// auditClientIP è l'IP del peer TCP (dietro un proxy è il proxy: gli header
+// di inoltro non vengono creduti qui, vedi middleware.ClientIPResolver).
+func auditClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return sanitizeLogField(host)
+}
+
+// auditAuthLog registra eventi di autenticazione/amministrazione in formato
+// strutturato chiave=valore, senza credenziali.
+func auditAuthLog(event, result, username string, r *http.Request, extra string) {
+	if extra != "" {
+		extra = " " + extra
+	}
+	log.Printf("audit event=%s result=%s username=%q ip=%q%s", event, result, sanitizeLogField(username), auditClientIP(r), extra)
+}
+
 type AuthHandler struct {
 	Users         *db.UsersRepo
 	Tokens        *auth.TokenManager
@@ -59,6 +96,8 @@ func NewAuthHandler(users *db.UsersRepo, tokens *auth.TokenManager, refreshToken
 // generoso e chiude ogni possibilità di allocazione incontrollata su questo
 // endpoint pubblico (raggiungibile senza autenticazione).
 const maxLoginBodyBytes = 4 << 10 // 4 KiB
+
+var errLoginLookupTimeout = errors.New("lookup login oltre il timeout")
 
 // Login gestisce POST /api/v1/auth/login
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
@@ -105,15 +144,25 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	var user *models.User
 	passwordOK := false
 	err := auth.UsePasswordSlot(r.Context(), func() error {
+		// Timeout breve sulla lookup dentro lo slot: un DB lento non deve
+		// tenere occupati gli slot bcrypt indefinitamente. Lo slot viene
+		// liberato dal defer di UsePasswordSlot in ogni caso.
+		lookupCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		var lookupErr error
-		user, lookupErr = h.Users.GetByUsername(r.Context(), username)
+		user, lookupErr = h.Users.GetByUsername(lookupCtx, username)
+		cancel()
 		if lookupErr != nil {
+			if errors.Is(lookupErr, context.DeadlineExceeded) && r.Context().Err() == nil {
+				return errLoginLookupTimeout
+			}
 			return lookupErr
 		}
 		passwordOK = user != nil && auth.CheckPasswordHeld(user.PasswordHash, req.Password)
 		return nil
 	})
-	if errors.Is(err, auth.ErrBcryptBusy) {
+	if errors.Is(err, auth.ErrBcryptBusy) || errors.Is(err, errLoginLookupTimeout) {
+		// Stesso 503 generico per sovraccarico e lookup lenta: nessun
+		// oracolo su esistenza utente o stato del DB.
 		w.Header().Set("Retry-After", "1")
 		httpx.WriteErrorCode(w, http.StatusServiceUnavailable,
 			"autenticazione temporaneamente occupata, riprovare", "service_unavailable")
@@ -125,6 +174,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !passwordOK {
+		auditAuthLog("user_login", "failure", username, r, "reason=invalid_credentials")
 		sleepUntilMinResponseTime(start)
 		httpx.WriteErrorCode(w, http.StatusUnauthorized, "credenziali non valide", "invalid_credentials")
 		return
@@ -134,6 +184,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	// password sbagliata resta indistinguibile da un account inesistente e
 	// non permette di scoprire quali username sono bloccati.
 	if user.BlockedAt != nil {
+		auditAuthLog("user_login", "failure", username, r, "reason=account_blocked")
 		httpx.WriteErrorCode(w, http.StatusForbidden,
 			"account bloccato dall'amministratore", "account_blocked")
 		return
@@ -154,6 +205,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	auditAuthLog("user_login", "success", user.Username, r, "")
 	httpx.WriteJSON(w, http.StatusOK, models.LoginResponse{
 		Token:            token,
 		ExpiresAt:        expiresAt,
@@ -361,6 +413,7 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var current *db.RefreshToken
+	refreshPresented := strings.TrimSpace(req.RefreshToken) != ""
 	if raw := strings.TrimSpace(req.RefreshToken); raw != "" {
 		rt, err := h.RefreshTokens.GetByHash(r.Context(), auth.HashRefreshToken(raw))
 		if err != nil {
@@ -371,10 +424,18 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 		current = rt
 	}
 
-	if claims == nil && current == nil {
+	if claims == nil && current == nil && !refreshPresented {
 		httpx.WriteErrorCode(w, http.StatusUnauthorized, "utente non autenticato", "invalid_token")
 		return
 	}
+
+	// Refresh presentato ma sconosciuto o di un altro utente: la famiglia
+	// refresh NON viene chiusa da questa richiesta. L'access token valido
+	// viene comunque revocato, ma la risposta è 401 invalid_grant invece
+	// di un 200 silenzioso, così il client sa che la sessione refresh
+	// resta aperta e deve gestirla. Stessa risposta per "sconosciuto" e
+	// "di un altro utente": nessun oracolo.
+	invalidRefresh := refreshPresented && (current == nil || (claims != nil && current.UserID != claims.UserID))
 
 	// Un access token valido non deve poter revocare la famiglia di un altro
 	// utente presentando un refresh token che non gli appartiene. Senza
@@ -392,6 +453,10 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusInternalServerError, "impossibile revocare il token")
 			return
 		}
+	}
+	if invalidRefresh {
+		httpx.WriteErrorCode(w, http.StatusUnauthorized, "refresh token non valido", "invalid_grant")
+		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

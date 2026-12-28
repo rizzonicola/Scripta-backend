@@ -11,6 +11,20 @@ import (
 
 func validEnv(t *testing.T) {
 	t.Helper()
+	// Isola il test da qualunque variabile di configurazione presente
+	// nell'ambiente del runner: loadConfig è fail-closed sui valori
+	// invalidi, quindi un env sporco renderebbe i test non deterministici.
+	for _, key := range []string{
+		"HOST", "PORT", "DB_PATH", "BLOB_DIR", "TRUSTED_PROXIES",
+		"TRUSTED_CLIENT_IP_HEADER", "JWT_TTL", "REFRESH_TOKEN_TTL",
+		"ADMIN_SESSION_TTL", "TURSO_SYNC_URL", "TURSO_AUTH_TOKEN",
+		"TURSO_SYNC_INTERVAL", "SYNC_MAX_BODY_BYTES",
+		"SYNC_MEMORY_BUDGET_BYTES", "ACCOUNT_CACHE_TTL",
+		"ATTACHMENTS_ENABLED", "ATTACHMENT_MAX_BYTES",
+		"ATTACHMENT_CHUNK_BYTES",
+	} {
+		t.Setenv(key, "")
+	}
 	t.Setenv("JWT_SECRET", testSecret)
 	t.Setenv("ADMIN_USER", "root")
 	t.Setenv("ADMIN_PASS", "a-very-long-admin-pass")
@@ -18,22 +32,31 @@ func validEnv(t *testing.T) {
 
 func TestJWTTTLFromEnvironment(t *testing.T) {
 	cases := []struct {
-		name string
-		env  string
-		want time.Duration
+		name    string
+		env     string
+		want    time.Duration
+		wantErr bool
 	}{
-		{"assente = default 1h", "", 1 * time.Hour},
-		{"720h", "720h", 720 * time.Hour},
-		{"12h", "12h", 12 * time.Hour},
-		{"non valido = default", "tanto", 1 * time.Hour},
-		{"negativo = default", "-5h", 1 * time.Hour},
-		{"zero = default", "0s", 1 * time.Hour},
+		{"assente = default 1h", "", 1 * time.Hour, false},
+		{"720h", "720h", 720 * time.Hour, false},
+		{"12h", "12h", 12 * time.Hour, false},
+		// Fail-closed: un valore presente ma invalido blocca l'avvio,
+		// non ricade in silenzio sul default.
+		{"non valido = errore", "tanto", 0, true},
+		{"negativo = errore", "-5h", 0, true},
+		{"zero = errore", "0s", 0, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			validEnv(t)
 			t.Setenv("JWT_TTL", c.env)
 			cfg, err := loadConfig()
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("loadConfig con JWT_TTL=%q accettata, atteso errore", c.env)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("loadConfig: %v", err)
 			}
@@ -46,21 +69,30 @@ func TestJWTTTLFromEnvironment(t *testing.T) {
 
 func TestRefreshTTLFromEnvironment(t *testing.T) {
 	cases := []struct {
-		name string
-		env  string
-		want time.Duration
+		name    string
+		env     string
+		want    time.Duration
+		wantErr bool
 	}{
-		{"assente = default 90g", "", 90 * 24 * time.Hour},
-		{"2160h", "2160h", 2160 * time.Hour},
-		{"non valido = default", "tanto", 90 * 24 * time.Hour},
-		{"negativo = default", "-5h", 90 * 24 * time.Hour},
-		{"zero = default", "0s", 90 * 24 * time.Hour},
+		{"assente = default 90g", "", 90 * 24 * time.Hour, false},
+		{"2160h", "2160h", 2160 * time.Hour, false},
+		{"8760h = tetto 1 anno", "8760h", 8760 * time.Hour, false},
+		{"oltre il tetto = errore", "8761h", 0, true},
+		{"non valido = errore", "tanto", 0, true},
+		{"negativo = errore", "-5h", 0, true},
+		{"zero = errore", "0s", 0, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			validEnv(t)
 			t.Setenv("REFRESH_TOKEN_TTL", c.env)
 			cfg, err := loadConfig()
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("loadConfig con REFRESH_TOKEN_TTL=%q accettata, atteso errore", c.env)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("loadConfig: %v", err)
 			}
@@ -83,6 +115,9 @@ func TestComposePassesJWTTTL(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `REFRESH_TOKEN_TTL: "${REFRESH_TOKEN_TTL:-}"`) {
 		t.Fatal("docker-compose.yml non inoltra REFRESH_TOKEN_TTL al container")
+	}
+	if !strings.Contains(string(raw), `HOST: "0.0.0.0"`) {
+		t.Fatal("docker-compose.yml non forza HOST=0.0.0.0 nel container")
 	}
 	env, err := os.ReadFile(".env.example")
 	if err != nil {

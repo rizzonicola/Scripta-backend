@@ -14,6 +14,11 @@ services:
       ATTACHMENTS_ENABLED: "${ATTACHMENTS_ENABLED:-}"
       ATTACHMENT_MAX_BYTES: "${ATTACHMENT_MAX_BYTES:-}"
       ATTACHMENT_CHUNK_BYTES: "${ATTACHMENT_CHUNK_BYTES:-}"
+      # Nel container il bind deve essere 0.0.0.0 (vedi Dockerfile): il
+      # default del binario nudo è 127.0.0.1, che qui renderebbe il port
+      # publishing irraggiungibile. L'esposizione esterna resta il binding
+      # 127.0.0.1 qui sopra.
+      HOST: "0.0.0.0"  # nel container deve ascoltare su tutte le interfacce: il bind è già limitato a 127.0.0.1 dalla porta
       PORT: "${PORT:-8080}"
       # OBBLIGATORI, nessun default: se mancano `docker compose up` fallisce
       # e il server rifiuta comunque valori d'esempio/troppo corti.
@@ -54,6 +59,15 @@ services:
       TURSO_SYNC_INTERVAL: "${TURSO_SYNC_INTERVAL:-}"
     volumes:
       - notes-data:/data
+    # Hardening: il server scrive solo in /data (DB + blobs); il resto del
+    # filesystem è in sola lettura, /tmp è una tmpfs effimera.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     stop_grace_period: 40s   # > shutdown graceful del server (30s)
     # healthcheck ereditato dall'immagine (Dockerfile): stessa soglia, stesso PORT.
 

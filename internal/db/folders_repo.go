@@ -140,3 +140,10 @@ func (r *FoldersRepo) PurgeExpiredTombstones(ctx context.Context, olderThan int6
 func (r *FoldersRepo) TouchSynced(ctx context.Context, userID, id string, syncedAt int64) error {
 	return touchSynced(ctx, r.db, "folders", userID, id, syncedAt)
 }
+
+// LWWState restituisce updated_at e stato tombstone della riga sul server,
+// senza leggerne il contenuto. found=false se la riga non esiste per questo
+// utente.
+func (r *FoldersRepo) LWWState(ctx context.Context, userID, id string) (updatedAt int64, deleted, found bool, err error) {
+	return lwwState(ctx, r.db, "folders", userID, id)
+}

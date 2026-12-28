@@ -302,8 +302,8 @@ type SyncRejectedResponse struct {
 // restare flessibile senza dover fare migrazioni ad ogni nuova preferenza.
 type UserSettings struct {
 	Theme       string  `json:"theme"`        // es. "light" | "dark" | "system"
-	ColorScheme string  `json:"color_scheme"` // es. "blue", "solarized", ecc.
-	Language    string  `json:"language"`     // es. "it", "en"
+	ColorScheme string  `json:"color_scheme"` // "dark_teal" | "oled" | "nord" | "midnight_purple" | "forest" | "coffee" | "clean_light" | "solarized_light"
+	Language    string  `json:"language"`     // "it" | "en" | "fr" | "system"
 	FontFamily  string  `json:"font_family"`  // es. "Inter", "JetBrains Mono"
 	FontSize    int     `json:"font_size"`    // in px/pt
 	LineSpacing float64 `json:"line_spacing"` // es. 1.0, 1.5

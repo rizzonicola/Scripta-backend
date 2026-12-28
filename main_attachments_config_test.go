@@ -22,9 +22,16 @@ func TestAttachmentConfigDefaultsAndEnvironment(t *testing.T) {
 		t.Fatalf("default limiti inattesi: max=%d chunk=%d", cfg.AttachmentMaxBytes, cfg.AttachmentChunkBytes)
 	}
 
+	// Fail-closed: ATTACHMENT_MAX_BYTES oltre il tetto di 2 GiB blocca
+	// l'avvio (niente fallback silenzioso al default).
+	t.Setenv("ATTACHMENT_MAX_BYTES", "2147483649")
+	if _, err = loadConfig(); err == nil {
+		t.Fatal("ATTACHMENT_MAX_BYTES oltre il massimo accettato")
+	}
+
 	t.Setenv("ATTACHMENTS_ENABLED", "OfF")
 	t.Setenv("BLOB_DIR", "/tmp/scripta-blobs")
-	t.Setenv("ATTACHMENT_MAX_BYTES", "2147483649")
+	t.Setenv("ATTACHMENT_MAX_BYTES", "2147483648")
 	t.Setenv("ATTACHMENT_CHUNK_BYTES", "1")
 	cfg, err = loadConfig()
 	if err != nil {
@@ -33,7 +40,7 @@ func TestAttachmentConfigDefaultsAndEnvironment(t *testing.T) {
 	if cfg.AttachmentsEnabled || cfg.BlobDir != "/tmp/scripta-blobs" {
 		t.Fatalf("override boolean/path inattesi: enabled=%v dir=%q", cfg.AttachmentsEnabled, cfg.BlobDir)
 	}
-	if cfg.AttachmentMaxBytes != defaultAttachmentMaxBytes || cfg.AttachmentChunkBytes != minAttachmentChunkBytes {
+	if cfg.AttachmentMaxBytes != maxAttachmentMaxBytes || cfg.AttachmentChunkBytes != minAttachmentChunkBytes {
 		t.Fatalf("clamp limiti inatteso: max=%d chunk=%d", cfg.AttachmentMaxBytes, cfg.AttachmentChunkBytes)
 	}
 

@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -30,12 +32,22 @@ import (
 var templatesFS embed.FS
 
 // serverVersion è riportata da /healthz (e verificata dai test).
-const serverVersion = "2.1.0"
+const serverVersion = "2.2.0"
 
-// methodNotAllowedJSON risponde 405 in JSON per i pattern senza handler per
-// il metodo richiesto.
-func methodNotAllowedJSON(w http.ResponseWriter, r *http.Request) {
-	httpx.WriteError(w, http.StatusMethodNotAllowed, "metodo non consentito")
+// methodNotAllowed risponde 405 in JSON (con header Allow) per le rotte il
+// cui controllo del metodo vive in main.go: i pattern con metodo del mux
+// (Go 1.22+) risponderebbero da soli con un 405 text/plain.
+func methodNotAllowed(allow string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", allow)
+		httpx.WriteError(w, http.StatusMethodNotAllowed, "metodo non consentito")
+	}
+}
+
+// notFoundJSON è il catch-all: una rotta sconosciuta risponde 404 JSON con
+// codice stabile, non il text/plain di default del mux.
+func notFoundJSON(w http.ResponseWriter, r *http.Request) {
+	httpx.WriteErrorCode(w, http.StatusNotFound, "not found", "not_found")
 }
 
 // chain compone più middleware in ordine di applicazione (il primo elencato
@@ -65,6 +77,7 @@ type config struct {
 	JWTSecret       string
 	AdminUser       string
 	AdminPass       string
+	Host            string
 	Port            string
 	JWTTTL          time.Duration
 	RefreshTTL      time.Duration
@@ -89,12 +102,75 @@ type config struct {
 }
 
 // Segreti di esempio/placeholder che NON devono mai essere accettati.
-var insecureValues = []string{"admin", "password", "changeme", "change-me", "cambiami", "secret", "change-me-in-production-please"}
+// Include gli esempi comparsi in passato nel README/quick-start: un valore
+// pubblicato nella documentazione è un valore noto a chiunque.
+var insecureValues = []string{
+	"admin", "password", "changeme", "change-me", "cambiami", "secret",
+	"change-me-in-production-please",
+	"a-long-unique-admin-password", "a-long-unique-password",
+	"long-unique-admin-password", "unique-admin-password",
+	"a-long-admin-password", "long-admin-password",
+	"a-unique-admin-password", "your-admin-password",
+	"your-long-unique-admin-password",
+}
 
 func looksInsecure(v string) bool {
 	l := strings.ToLower(strings.TrimSpace(v))
-	for _, bad := range insecureValues {
-		if l == bad || strings.HasPrefix(l, bad+"-") || strings.HasPrefix(l, bad+"_") {
+	// Anche con suffisso numerico (password1234, changeme1234,
+	// admin12345678, password-1234): aggiungere cifre a un placeholder non
+	// lo rende un segreto.
+	stripped := strings.TrimRight(strings.TrimRight(l, "0123456789"), "-_")
+	for _, candidate := range []string{l, stripped} {
+		for _, bad := range insecureValues {
+			if candidate == bad || strings.HasPrefix(candidate, bad+"-") || strings.HasPrefix(candidate, bad+"_") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// distinctRunes conta i caratteri distinti: un segreto lungo ma composto da
+// un solo carattere ripetuto (o pochissimi) ha entropia quasi nulla.
+func distinctRunes(v string) int {
+	seen := make(map[rune]struct{})
+	for _, r := range strings.TrimSpace(v) {
+		seen[r] = struct{}{}
+	}
+	return len(seen)
+}
+
+// validHost accetta un IP (v4 o v6 senza parentesi) o un hostname, senza
+// porta: HOST=127.0.0.1:8080 è un errore di configurazione, non un bind.
+func validHost(host string) bool {
+	if host == "" || len(host) > 253 || strings.ContainsAny(host, " \t/\\") {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if strings.Contains(host, ":") {
+		return false // porta (o IPv6 con parentesi): non ammessa in HOST
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// trustedProxiesWildcard segnala un TRUSTED_PROXIES che fiderebbe qualunque
+// peer (0.0.0.0/0 o ::/0): l'header IP creduto diventerebbe falsificabile da
+// chiunque raggiunga il server.
+func trustedProxiesWildcard(proxies []string) bool {
+	for _, raw := range proxies {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Bits() == 0 {
 			return true
 		}
 	}
@@ -104,6 +180,11 @@ func looksInsecure(v string) bool {
 const (
 	minJWTSecretLen                   = 32
 	minAdminPassLen                   = 12
+	minJWTSecretDistinct              = 8
+	minAdminPassDistinct              = 6
+	maxRefreshTTL                     = 8760 * time.Hour // 1 anno
+	maxAdminSessionTTL                = 168 * time.Hour  // 7 giorni
+	defaultHost                       = "127.0.0.1"
 	defaultAttachmentMaxBytes   int64 = 100 << 20
 	maxAttachmentMaxBytes       int64 = 2 << 30
 	defaultAttachmentChunkBytes int64 = 4 << 20
@@ -122,6 +203,7 @@ func loadConfig() (config, error) {
 		JWTSecret:            os.Getenv("JWT_SECRET"),
 		AdminUser:            os.Getenv("ADMIN_USER"),
 		AdminPass:            os.Getenv("ADMIN_PASS"),
+		Host:                 getEnv("HOST", defaultHost),
 		Port:                 getEnv("PORT", "8080"),
 		JWTTTL:               1 * time.Hour,
 		RefreshTTL:           90 * 24 * time.Hour,
@@ -154,80 +236,107 @@ func loadConfig() (config, error) {
 		return c, fmt.Errorf("configurazione non valida: TRUSTED_CLIENT_IP_HEADER=%q (usare cf-connecting-ip, x-forwarded-for o none)", rawIPHeader)
 	}
 
+	// Fail-closed su TUTTA la configurazione: un valore env presente ma
+	// invalido blocca l'avvio con un errore esplicito. Mai fallback
+	// silenzioso al default: chi ha impostato un TTL/limite crede che valga,
+	// e un refuso non deve trasformarsi in una configurazione diversa.
 	var problems []string
-	if c.JWTSecret == "" || strings.TrimSpace(c.JWTSecret) == "" {
+	if strings.TrimSpace(c.JWTSecret) == "" {
 		problems = append(problems, "JWT_SECRET non impostato")
-	} else if looksInsecure(c.JWTSecret) || len(strings.TrimSpace(c.JWTSecret)) < minJWTSecretLen {
-		problems = append(problems, fmt.Sprintf("JWT_SECRET troppo corto (<%d caratteri) o di esempio", minJWTSecretLen))
+	} else if looksInsecure(c.JWTSecret) || len(strings.TrimSpace(c.JWTSecret)) < minJWTSecretLen || distinctRunes(c.JWTSecret) < minJWTSecretDistinct {
+		problems = append(problems, fmt.Sprintf("JWT_SECRET troppo corto (<%d caratteri), di esempio o con troppi pochi caratteri distinti (<%d)", minJWTSecretLen, minJWTSecretDistinct))
 	}
 	if c.AdminUser == "" {
 		problems = append(problems, "ADMIN_USER non impostato")
 	}
-	if c.AdminPass == "" || strings.TrimSpace(c.AdminPass) == "" {
+	if strings.TrimSpace(c.AdminPass) == "" {
 		problems = append(problems, "ADMIN_PASS non impostato")
-	} else if looksInsecure(c.AdminPass) || len(strings.TrimSpace(c.AdminPass)) < minAdminPassLen {
-		problems = append(problems, fmt.Sprintf("ADMIN_PASS troppo corta (<%d caratteri) o di esempio", minAdminPassLen))
+	} else if looksInsecure(c.AdminPass) || len(strings.TrimSpace(c.AdminPass)) < minAdminPassLen || distinctRunes(c.AdminPass) < minAdminPassDistinct {
+		problems = append(problems, fmt.Sprintf("ADMIN_PASS troppo corta (<%d caratteri), di esempio o con troppi pochi caratteri distinti (<%d)", minAdminPassLen, minAdminPassDistinct))
 	}
-	if len(problems) > 0 {
-		return c, errors.New("configurazione non valida: " + strings.Join(problems, "; ") +
-			". Generare un segreto con: openssl rand -base64 48")
+	if strings.TrimSpace(c.JWTSecret) != "" && strings.TrimSpace(c.JWTSecret) == strings.TrimSpace(c.AdminPass) {
+		problems = append(problems, "JWT_SECRET e ADMIN_PASS devono essere diversi")
+	}
+	c.Host = strings.TrimSpace(c.Host)
+	if !validHost(c.Host) {
+		problems = append(problems, fmt.Sprintf("HOST non valido (%q): usare un IP o un hostname, senza porta", c.Host))
 	}
 
-	parseDur := func(key string, dst *time.Duration) {
-		if raw := os.Getenv(key); raw != "" {
-			if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-				*dst = d
-			} else {
-				log.Printf("%s non valido (%q), uso il default (%s)", key, raw, *dst)
-			}
+	parseDur := func(key string, dst *time.Duration, allowZero bool) {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			return
 		}
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 || (d == 0 && !allowZero) {
+			kind := "positiva"
+			if allowZero {
+				kind = "non negativa"
+			}
+			problems = append(problems, fmt.Sprintf("%s non valido (%q): usare una durata Go %s, es. 1h", key, raw, kind))
+			return
+		}
+		*dst = d
 	}
-	parseDur("JWT_TTL", &c.JWTTTL)
-	parseDur("REFRESH_TOKEN_TTL", &c.RefreshTTL)
-	parseDur("ADMIN_SESSION_TTL", &c.AdminSessionTTL)
-	parseDur("TURSO_SYNC_INTERVAL", &c.TursoInterval)
+	parseDur("JWT_TTL", &c.JWTTTL, false)
+	parseDur("REFRESH_TOKEN_TTL", &c.RefreshTTL, false)
+	parseDur("ADMIN_SESSION_TTL", &c.AdminSessionTTL, false)
+	parseDur("TURSO_SYNC_INTERVAL", &c.TursoInterval, true)
+	parseDur("ACCOUNT_CACHE_TTL", &c.AccountCacheTTL, true)
 
 	// Un token non deve poter sopravvivere alla finestra di retention delle
 	// revoche per utente: dopo quel periodo la revoca viene potata e un JWT
 	// ancora valido tornerebbe accettato (es. dopo un reset password).
 	if c.JWTTTL > auth.UserRevocationRetention {
-		return c, fmt.Errorf("configurazione non valida: JWT_TTL (%s) supera la retention delle revoche (%s)", c.JWTTTL, auth.UserRevocationRetention)
+		problems = append(problems, fmt.Sprintf("JWT_TTL (%s) supera la retention delle revoche (%s)", c.JWTTTL, auth.UserRevocationRetention))
+	}
+	if c.RefreshTTL > maxRefreshTTL {
+		problems = append(problems, fmt.Sprintf("REFRESH_TOKEN_TTL (%s) supera il massimo consentito (%s)", c.RefreshTTL, maxRefreshTTL))
+	}
+	if c.AdminSessionTTL > maxAdminSessionTTL {
+		problems = append(problems, fmt.Sprintf("ADMIN_SESSION_TTL (%s) supera il massimo consentito (%s)", c.AdminSessionTTL, maxAdminSessionTTL))
 	}
 
-	if raw := os.Getenv("SYNC_MAX_BODY_BYTES"); raw != "" {
-		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
-			c.SyncMaxBody = n
-		} else {
-			log.Printf("SYNC_MAX_BODY_BYTES non valido (%q), uso il default", raw)
+	parsePositiveInt := func(key string, dst *int64) {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			return
 		}
-	}
-	if raw := os.Getenv("SYNC_MEMORY_BUDGET_BYTES"); raw != "" {
-		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
-			c.SyncMemoryBudget = n
-		} else {
-			log.Printf("SYNC_MEMORY_BUDGET_BYTES non valido (%q), uso il default", raw)
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 {
+			problems = append(problems, fmt.Sprintf("%s non valido (%q): usare un intero positivo", key, raw))
+			return
 		}
+		*dst = n
 	}
-	if raw := os.Getenv("ACCOUNT_CACHE_TTL"); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
-			c.AccountCacheTTL = d
-		} else {
-			log.Printf("ACCOUNT_CACHE_TTL non valido (%q), uso il default (%s)", raw, c.AccountCacheTTL)
-		}
-	}
-	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("ATTACHMENTS_ENABLED"))); raw == "0" || raw == "false" || raw == "no" || raw == "off" {
+	parsePositiveInt("SYNC_MAX_BODY_BYTES", &c.SyncMaxBody)
+	parsePositiveInt("SYNC_MEMORY_BUDGET_BYTES", &c.SyncMemoryBudget)
+
+	switch raw := strings.ToLower(strings.TrimSpace(os.Getenv("ATTACHMENTS_ENABLED"))); raw {
+	case "":
+	case "1", "true", "yes", "on":
+		c.AttachmentsEnabled = true
+	case "0", "false", "no", "off":
 		c.AttachmentsEnabled = false
+	default:
+		problems = append(problems, fmt.Sprintf("ATTACHMENTS_ENABLED non valido (%q): usare true o false", raw))
 	}
 	c.BlobDir = getEnv("BLOB_DIR", filepath.Join(filepath.Dir(c.DBPath), "blobs"))
-	if raw := os.Getenv("ATTACHMENT_MAX_BYTES"); raw != "" {
-		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 && n <= maxAttachmentMaxBytes {
-			c.AttachmentMaxBytes = n
+	if raw := strings.TrimSpace(os.Getenv("ATTACHMENT_MAX_BYTES")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 || n > maxAttachmentMaxBytes {
+			problems = append(problems, fmt.Sprintf("ATTACHMENT_MAX_BYTES non valido (%q): usare un intero tra 1 e %d", raw, maxAttachmentMaxBytes))
 		} else {
-			log.Printf("ATTACHMENT_MAX_BYTES non valido (%q), uso il default (%d)", raw, defaultAttachmentMaxBytes)
+			c.AttachmentMaxBytes = n
 		}
 	}
-	if raw := os.Getenv("ATTACHMENT_CHUNK_BYTES"); raw != "" {
-		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+	if raw := strings.TrimSpace(os.Getenv("ATTACHMENT_CHUNK_BYTES")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 {
+			problems = append(problems, fmt.Sprintf("ATTACHMENT_CHUNK_BYTES non valido (%q): usare un intero positivo", raw))
+		} else {
+			// Il clamp resta: un chunk fuori intervallo viene ricondotto
+			// ai limiti supportati dal protocollo, senza bloccare l'avvio.
 			if n < minAttachmentChunkBytes {
 				n = minAttachmentChunkBytes
 			}
@@ -235,9 +344,11 @@ func loadConfig() (config, error) {
 				n = maxAttachmentChunkBytes
 			}
 			c.AttachmentChunkBytes = n
-		} else {
-			log.Printf("ATTACHMENT_CHUNK_BYTES non valido (%q), uso il default (%d)", raw, defaultAttachmentChunkBytes)
 		}
+	}
+	if len(problems) > 0 {
+		return c, errors.New("configurazione non valida: " + strings.Join(problems, "; ") +
+			". Generare un segreto con: openssl rand -base64 48")
 	}
 	return c, nil
 }
@@ -401,7 +512,7 @@ func buildRouterWithAdminHandler(cfg config, sqlDB *sql.DB, tm *auth.TokenManage
 	adminAuth := middleware.SessionAuthAdmin(adminSessions)
 	mux.Handle("GET /admin/login", http.HandlerFunc(adminHandler.LoginPage))
 	mux.Handle("POST /admin/login", chain(adminLoginRateLimit, sameOrigin)(http.HandlerFunc(adminHandler.Login)))
-	mux.HandleFunc("/admin/login", methodNotAllowedJSON)
+	mux.HandleFunc("/admin/login", methodNotAllowed("GET, HEAD, POST"))
 	mux.Handle("/admin/logout", adminAuth(sameOrigin(http.HandlerFunc(adminHandler.Logout))))
 	mux.Handle("/admin", adminAuth(http.HandlerFunc(adminHandler.UsersPage)))
 	mux.Handle("/admin/users/create", adminAuth(sameOrigin(http.HandlerFunc(adminHandler.CreateUser))))
@@ -434,12 +545,21 @@ func buildRouterWithAdminHandler(cfg config, sqlDB *sql.DB, tm *auth.TokenManage
 	mux.Handle("/api/v1/notes/download", requireJWT(http.HandlerFunc(notesHandler.DownloadMarkdown)))
 	mux.Handle("GET /api/v1/user/settings", requireJWT(http.HandlerFunc(settingsHandler.GetSettings)))
 	mux.Handle("PUT /api/v1/user/settings", requireJWT(http.HandlerFunc(settingsHandler.UpdateSettings)))
-	mux.Handle("/api/v1/user/settings", requireJWT(http.HandlerFunc(methodNotAllowedJSON)))
+	mux.Handle("/api/v1/user/settings", requireJWT(methodNotAllowed("GET, HEAD, PUT")))
 
+	// Health/readiness: solo GET (il pattern GET copre anche HEAD); gli
+	// altri metodi cadono sul pattern senza metodo e rispondono 405 JSON
+	// con Allow, invece del 405 text/plain automatico del mux.
 	health := newHealthHandler(caps)
-	mux.HandleFunc("/healthz", health)
-	mux.HandleFunc("/health", health)
-	mux.HandleFunc("/readyz", readyHandler(sqlDB))
+	mux.HandleFunc("GET /healthz", health)
+	mux.HandleFunc("/healthz", methodNotAllowed("GET, HEAD"))
+	mux.HandleFunc("GET /health", health)
+	mux.HandleFunc("/health", methodNotAllowed("GET, HEAD"))
+	mux.HandleFunc("GET /readyz", readyHandler(sqlDB))
+	mux.HandleFunc("/readyz", methodNotAllowed("GET, HEAD"))
+
+	// Catch-all: qualunque altra rotta è un 404 JSON, non text/plain.
+	mux.HandleFunc("/", notFoundJSON)
 
 	// Timing è il più esterno: misura l'intera richiesta (comprese Gzip e
 	// SecurityHeaders) e vede il primo WriteHeader così come lo vede il client.
@@ -509,12 +629,15 @@ func main() {
 	if len(cfg.TrustedProxies) > 0 && cfg.TrustedClientIPHeader == "none" {
 		log.Printf("TRUSTED_PROXIES impostato senza header di inoltro creduto: il rate limit usa l'IP del peer; impostare cf-connecting-ip solo se l'ingress sovrascrive Cf-Connecting-IP")
 	}
+	if trustedProxiesWildcard(cfg.TrustedProxies) {
+		log.Printf("ATTENZIONE: TRUSTED_PROXIES include 0.0.0.0/0 o ::/0: QUALUNQUE peer è considerato proxy fidato e può falsificare l'header IP creduto (rate limit aggirabile); restringere TRUSTED_PROXIES ai soli IP/CIDR dell'ingress")
+	}
 
 	// Timeout espliciti: senza di essi un client lento (slowloris) può
 	// tenere aperte connessioni all'infinito. ReadTimeout/WriteTimeout sono
 	// generosi perché un batch di sync può pesare decine di MiB.
 	srv := &http.Server{
-		Addr:              ":" + cfg.Port,
+		Addr:              net.JoinHostPort(cfg.Host, cfg.Port),
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,
@@ -747,7 +870,11 @@ func startTombstonePurgeLoop(ctx context.Context, tm *auth.TokenManager, notesRe
 // attachmentsMaintenanceInterval mantiene sessioni e file orfani senza bloccare l'avvio.
 const (
 	attachmentsMaintenanceInterval = time.Hour
-	attachmentsOrphanGrace         = 24 * time.Hour
+	// Un blob senza allegato attivo viene rimosso solo dopo 30 giorni,
+	// allineato alla retention dei tombstone (db.TombstoneRetention): un
+	// client offline a lungo deve poter ancora completare/referenziare
+	// l'upload prima che i byte spariscano.
+	attachmentsOrphanGrace = 30 * 24 * time.Hour
 	// userFileCleanupTimeout limita l'attesa del lock utente e la rimozione
 	// dei file dopo la cancellazione account: la riga utente è già sparita,
 	// se i file restano vengono recuperati dalla manutenzione allegati.

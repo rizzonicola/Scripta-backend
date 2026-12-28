@@ -4,6 +4,7 @@
 package httpx
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,11 +24,49 @@ type ErrorBody struct {
 	Code  string `json:"code,omitempty"`
 }
 
-// WriteJSON scrive payload come JSON con lo status indicato.
+// maxBufferedJSONBytes è il tetto del buffer di WriteJSON: le risposte
+// piccole (auth, settings, errori, blob) vengono serializzate per intero
+// prima di WriteHeader; quelle grandi (sync full-resync) ricadono sullo
+// streaming storico invece di raddoppiare la memoria con una copia completa.
+const maxBufferedJSONBytes = 1 << 20
+
+var errJSONTooLargeToBuffer = errors.New("risposta JSON troppo grande da bufferizzare")
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.buf.Len()+len(p) > c.max {
+		return 0, errJSONTooLargeToBuffer
+	}
+	return c.buf.Write(p)
+}
+
+// WriteJSON scrive payload come JSON con lo status indicato. Serializza in
+// un buffer limitato prima di WriteHeader: un errore di encode su una
+// risposta piccola diventa un 500 pulito, non JSON troncato con status 200.
+// Oltre il tetto (sync grandi) si torna allo streaming diretto con la
+// stessa semantica di prima; il payload è già in memoria, quindi il costo
+// extra è solo la ri-serializzazione, non una seconda copia dei dati.
 func WriteJSON(w http.ResponseWriter, status int, payload interface{}) {
-	w.Header().Set("Content-Type", JSONContentType)
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	capped := &cappedBuffer{max: maxBufferedJSONBytes}
+	err := json.NewEncoder(capped).Encode(payload)
+	switch {
+	case err == nil:
+		w.Header().Set("Content-Type", JSONContentType)
+		w.WriteHeader(status)
+		_, _ = w.Write(capped.buf.Bytes())
+	case errors.Is(err, errJSONTooLargeToBuffer):
+		w.Header().Set("Content-Type", JSONContentType)
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(payload)
+	default:
+		w.Header().Set("Content-Type", JSONContentType)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "{\"error\":\"errore interno\"}\n")
+	}
 }
 
 // WriteError scrive una risposta di errore JSON senza codice.

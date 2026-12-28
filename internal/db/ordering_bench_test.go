@@ -22,7 +22,7 @@ func BenchmarkOrderingGet1MiB(b *testing.B) {
 		b.Fatal(err)
 	}
 	data := json.RawMessage(`{"k":"` + strings.Repeat("x", 1<<20) + `"}`)
-	if _, err := NewOrderingRepo(sqlDB).Apply(ctx, user.ID, 0, data); err != nil {
+	if _, _, _, err := NewOrderingRepo(sqlDB).Apply(ctx, user.ID, 0, data); err != nil {
 		b.Fatal(err)
 	}
 	repo := NewOrderingRepo(sqlDB)

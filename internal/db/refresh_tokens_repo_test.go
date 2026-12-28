@@ -31,7 +31,7 @@ func TestPurgeRevokedKeepsRecentReuseDetection(t *testing.T) {
 	}
 	if _, err := conn.ExecContext(ctx,
 		`UPDATE refresh_tokens SET revoked_at = ? WHERE id = ?`,
-		now.Add(-10*24*time.Hour).UnixMilli(), old.ID); err != nil {
+		now.Add(-40*24*time.Hour).UnixMilli(), old.ID); err != nil {
 		t.Fatal(err)
 	}
 

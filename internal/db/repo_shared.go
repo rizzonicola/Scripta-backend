@@ -1,6 +1,9 @@
 package db
 
-import "context"
+import (
+	"context"
+	"database/sql"
+)
 
 // folderSubtreeCTE seleziona root e tutti i suoi discendenti. UNION (non
 // UNION ALL) termina anche con cicli storici. Parametri: rootID, userID.
@@ -58,4 +61,50 @@ func touchSynced(ctx context.Context, d execer, table, userID, id string, synced
 		syncedAt, id, userID,
 	)
 	return err
+}
+
+// deleteBatched cancella a lotti di purgeBatchSize le righe di table che
+// soddisfano where (una sola condizione con un parametro intero: nome tabella
+// e condizione sono sempre costanti interne, mai input utente). Ogni lotto è
+// una transazione implicita autonoma: la connessione torna al pool tra un
+// lotto e l'altro, come per purgeExpiredTombstones, e il progresso resta se
+// ctx scade a metà.
+func deleteBatched(ctx context.Context, d execer, table, where string, arg int64) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		res, err := d.ExecContext(ctx,
+			`DELETE FROM `+table+` WHERE rowid IN (
+				SELECT rowid FROM `+table+` WHERE `+where+` LIMIT ?)`,
+			arg, purgeBatchSize,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n < purgeBatchSize {
+			return nil
+		}
+	}
+}
+
+// lwwState legge solo updated_at/deleted_at di una riga (niente contenuto):
+// serve alla sync per decidere se un push che altrimenti verrebbe rifiutato
+// ha in realtà già perso il LWW contro la versione sul server.
+func lwwState(ctx context.Context, d execer, table, userID, id string) (updatedAt int64, deleted, found bool, err error) {
+	var deletedAt sql.NullInt64
+	err = d.QueryRowContext(ctx,
+		`SELECT updated_at, deleted_at FROM `+table+` WHERE user_id = ? AND id = ?`,
+		userID, id).Scan(&updatedAt, &deletedAt)
+	if err == sql.ErrNoRows {
+		return 0, false, false, nil
+	}
+	if err != nil {
+		return 0, false, false, err
+	}
+	return updatedAt, deletedAt.Valid, true, nil
 }

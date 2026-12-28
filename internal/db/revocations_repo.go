@@ -107,10 +107,9 @@ func (r *RevocationRepo) LoadActive(ctx context.Context, now time.Time) (users m
 // e le revoche per utente più vecchie di userRevocationRetention (ogni token
 // emesso prima di allora è comunque scaduto).
 func (r *RevocationRepo) PurgeExpired(ctx context.Context, now time.Time, userRevocationRetention time.Duration) error {
-	if _, err := r.db.ExecContext(ctx, `DELETE FROM revoked_tokens WHERE expires_at <= ?`, now.UnixMilli()); err != nil {
+	if err := deleteBatched(ctx, r.db, "revoked_tokens", "expires_at <= ?", now.UnixMilli()); err != nil {
 		return err
 	}
-	_, err := r.db.ExecContext(ctx, `DELETE FROM user_token_revocations WHERE revoked_at < ?`,
+	return deleteBatched(ctx, r.db, "user_token_revocations", "revoked_at < ?",
 		now.Add(-userRevocationRetention).UnixMilli())
-	return err
 }

@@ -53,7 +53,7 @@ func TestRunAttachmentsMaintenanceCleansExpiredAndOrphanedData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Blob completato senza allegato attivo e più vecchio di 24 ore.
+	// Blob completato senza allegato attivo e più vecchio della grace di 30 giorni.
 	orphanSHA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	orphanUploadID := "33333333333333333333333333333333"
 	if err := store.CreatePart(orphanUploadID); err != nil {
@@ -78,7 +78,7 @@ func TestRunAttachmentsMaintenanceCleansExpiredAndOrphanedData(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := repo.InsertBlob(ctx, &models.Blob{
-		UserID: user.ID, SHA256: orphanSHA, SizeBytes: 11, Mime: "application/pdf", CreatedAt: now.Unix() - 25*60*60,
+		UserID: user.ID, SHA256: orphanSHA, SizeBytes: 11, Mime: "application/pdf", CreatedAt: now.Unix() - 31*24*60*60,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestRunAttachmentsMaintenanceCleansExpiredAndOrphanedData(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := repo.InsertBlob(ctx, &models.Blob{
-		UserID: user.ID, SHA256: activeSHA, SizeBytes: 6, Mime: "application/pdf", CreatedAt: now.Unix() - 25*60*60,
+		UserID: user.ID, SHA256: activeSHA, SizeBytes: 6, Mime: "application/pdf", CreatedAt: now.Unix() - 31*24*60*60,
 	}); err != nil {
 		t.Fatal(err)
 	}

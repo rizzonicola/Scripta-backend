@@ -18,3 +18,16 @@ notes-server
 id_rsa*
 id_ed25519*
 *.tfstate
+
+# Local runtime data must never enter the build context/image
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+/blobs/

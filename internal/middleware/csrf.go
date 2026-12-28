@@ -1,7 +1,11 @@
 package middleware
 
 import (
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
 
 	"notes-server/internal/httpx"
 )
@@ -41,9 +45,7 @@ func RequireSameOrigin(next http.Handler) http.Handler {
 					return
 				}
 			} else if origin != "" {
-				expectedHTTPS := "https://" + r.Host
-				expectedHTTP := "http://" + r.Host
-				if origin != expectedHTTPS && origin != expectedHTTP {
+				if !originAllowed(origin, r.Host) {
 					httpx.WriteError(w, http.StatusForbidden, "origin non consentita")
 					return
 				}
@@ -54,4 +56,40 @@ func RequireSameOrigin(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// originAllowed confronta Origin con l'host della richiesta. Lo scheme http
+// è accettato solo per host loopback (sviluppo locale): per un host pubblico
+// un Origin http non è la stessa origin del sito https e non deve passare
+// come fallback CSRF.
+func originAllowed(origin, host string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || u.User != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Host, host) {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return true
+	case "http":
+		return isLoopbackHost(u.Hostname())
+	default:
+		return false
+	}
+}
+
+func isLoopbackHost(hostname string) bool {
+	if strings.EqualFold(hostname, "localhost") {
+		return true
+	}
+	// Hostname con zona IPv6 o parentesi già rimosse da url.Hostname.
+	if a, err := netip.ParseAddr(strings.TrimSuffix(hostname, ".")); err == nil {
+		return a.Unmap().IsLoopback()
+	}
+	if ip := net.ParseIP(hostname); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }

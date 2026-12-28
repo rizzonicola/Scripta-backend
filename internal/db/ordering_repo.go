@@ -57,37 +57,58 @@ func (r *OrderingRepo) Get(ctx context.Context, userID string) (int64, json.RawM
 	return version, json.RawMessage(raw), nil
 }
 
-// Apply scrive data solo se baseVersion è ancora quella corrente. Il chiamante
-// legge comunque lo stato autoritativo con Get: qui basta sapere se il push è
-// stato accettato.
-func (r *OrderingRepo) Apply(ctx context.Context, userID string, baseVersion int64, data json.RawMessage) (bool, error) {
-	version, _, err := r.Get(ctx, userID)
-	if err != nil {
-		return false, err
+// Apply scrive data solo se baseVersion è ancora quella corrente e
+// restituisce SEMPRE versione e dati autoritativi risultanti (quelli appena
+// scritti, o quelli correnti se il push è stato ignorato): il chiamante non
+// deve rileggere il blob con una seconda Get (fino a 1 MiB per sync).
+// applied dice se il push è stato accettato.
+//
+// La lettura preliminare è della sola versione: il blob corrente viene letto
+// solo quando il push perde e va restituito com'è.
+func (r *OrderingRepo) Apply(ctx context.Context, userID string, baseVersion int64, data json.RawMessage) (version int64, authoritative json.RawMessage, applied bool, err error) {
+	var current int64
+	err = r.db.QueryRowContext(ctx,
+		`SELECT version FROM user_ordering WHERE user_id = ?`, userID).Scan(&current)
+	if err == sql.ErrNoRows {
+		current = 0
+	} else if err != nil {
+		return 0, nil, false, err
 	}
-	if baseVersion != version {
-		return false, nil
+	if baseVersion != current {
+		version, authoritative, err := r.Get(ctx, userID)
+		return version, authoritative, false, err
 	}
-	next := version + 1
-	_, err = r.db.ExecContext(ctx, `
+	// Stessa sanificazione di Get: un blob non valido non viene conservato né
+	// restituito (i client non saprebbero riserializzarlo).
+	raw := string(data)
+	if !json.Valid(data) {
+		raw = "{}"
+	}
+	next := current + 1
+	if _, err := r.db.ExecContext(ctx, `
 		INSERT INTO user_ordering (user_id, ordering_json, version) VALUES (?, ?, ?)
 		ON CONFLICT(user_id) DO UPDATE SET
 			ordering_json = excluded.ordering_json,
 			version = excluded.version`,
-		userID, string(data), next,
-	)
-	if err != nil {
-		return false, err
+		userID, raw, next,
+	); err != nil {
+		return 0, nil, false, err
 	}
-	return true, nil
+	orderingValidated.Store(userID, next)
+	return next, json.RawMessage(raw), true, nil
 }
 
 // Reset azzera il posizionamento dell'account e incrementa la versione, così
 // ogni client applicherà lo stato vuoto alla prossima sync invece di
 // ripristinare una copia locale rimasta indietro.
 func (r *OrderingRepo) Reset(ctx context.Context, userID string) (int64, error) {
-	version, _, err := r.Get(ctx, userID)
-	if err != nil {
+	// Solo la versione: leggere anche il blob (fino a 1 MiB) sarebbe sprecato.
+	var version int64
+	err := r.db.QueryRowContext(ctx,
+		`SELECT version FROM user_ordering WHERE user_id = ?`, userID).Scan(&version)
+	if err == sql.ErrNoRows {
+		version = 0
+	} else if err != nil {
 		return 0, err
 	}
 	next := version + 1

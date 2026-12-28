@@ -25,10 +25,11 @@ func TestPragma_ValgonoSuOgniConnessioneFisica(t *testing.T) {
 		if err := conn.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil || !strings.EqualFold(journal, "wal") {
 			t.Errorf("%s: journal_mode=%q err=%v, atteso wal", fase, journal, err)
 		}
-		// 1 = NORMAL. FULL (2) costerebbe un fsync per commit: cambiare la
-		// durabilità è una decisione del PM, non un effetto collaterale.
-		if got := pragmaInt(t, conn, "synchronous"); got != 1 {
-			t.Errorf("%s: synchronous=%d, atteso 1 (NORMAL)", fase, got)
+		// 2 = FULL: fsync del WAL a ogni commit, così un commit confermato
+		// sopravvive anche a un crash del sistema operativo (NORMAL in WAL
+		// può perdere l'ultimo commit in quel caso).
+		if got := pragmaInt(t, conn, "synchronous"); got != 2 {
+			t.Errorf("%s: synchronous=%d, atteso 2 (FULL)", fase, got)
 		}
 		if got := pragmaInt(t, conn, "busy_timeout"); got != 5000 {
 			t.Errorf("%s: busy_timeout=%d, atteso 5000", fase, got)

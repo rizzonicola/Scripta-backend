@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Fail on any reachable vulnerability.
+"""Fail on any reachable vulnerability. There is no allowlist.
 
 Usage: govulncheck -json ./... > govulncheck.json; check-govulncheck.py $?
 govulncheck -json writes a stream of JSON objects, not JSONL.
+
+The JSON is parsed even when govulncheck exits non-zero (it exits 3 when it
+finds vulnerabilities): the reachable IDs are printed before failing, so CI
+logs say *which* vulnerabilities blocked the build. Unreadable or truncated
+JSON fails closed instead of silently passing.
 """
 
 import json
 import sys
-
-ALLOWED: set[str] = set()
 
 
 def reachable_ids(path: str) -> set[str]:
@@ -36,21 +39,35 @@ def reachable_ids(path: str) -> set[str]:
 
 
 def main() -> int:
-    status = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-    if status != 0:
-        print(f"govulncheck failed with exit code {status}", file=sys.stderr)
-        return status
+    try:
+        status = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    except ValueError:
+        print(f"invalid govulncheck exit status argument: {sys.argv[1]!r}", file=sys.stderr)
+        return 2
 
-    ids = reachable_ids("govulncheck.json")
+    # Parse first, whatever the exit code: exit 3 is how govulncheck reports
+    # findings, and the IDs must reach the log. Unreadable JSON (missing
+    # file, truncated stream, garbage) fails closed.
+    try:
+        ids = reachable_ids("govulncheck.json")
+    except (OSError, ValueError) as exc:
+        print(f"cannot parse govulncheck.json (fail-closed): {exc}", file=sys.stderr)
+        if status != 0:
+            print(f"govulncheck also failed with exit code {status}", file=sys.stderr)
+        return 1
+
     if ids:
-        print("Reachable vulnerabilities: " + ", ".join(sorted(ids)))
+        print("Reachable vulnerabilities: " + ", ".join(sorted(ids)), file=sys.stderr)
     else:
         print("No reachable vulnerabilities reported.")
 
-    unexpected = ids - ALLOWED
-    if unexpected:
-        print("Unaccepted vulnerabilities: " + ", ".join(sorted(unexpected)), file=sys.stderr)
+    if ids:
         return 1
+    if status != 0:
+        # govulncheck failed without reporting reachable findings (build
+        # error, bad flags, ...): do not mask that as a clean scan.
+        print(f"govulncheck failed with exit code {status}", file=sys.stderr)
+        return status
     return 0
 
 

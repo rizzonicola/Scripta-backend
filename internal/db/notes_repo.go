@@ -188,3 +188,10 @@ func (r *NotesRepo) PurgeExpiredTombstones(ctx context.Context, olderThan int64)
 func (r *NotesRepo) TouchSynced(ctx context.Context, userID, id string, syncedAt int64) error {
 	return touchSynced(ctx, r.db, "notes", userID, id, syncedAt)
 }
+
+// LWWState restituisce updated_at e stato tombstone della riga sul server,
+// senza leggerne il contenuto. found=false se la riga non esiste per questo
+// utente.
+func (r *NotesRepo) LWWState(ctx context.Context, userID, id string) (updatedAt int64, deleted, found bool, err error) {
+	return lwwState(ctx, r.db, "notes", userID, id)
+}

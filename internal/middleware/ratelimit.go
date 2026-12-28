@@ -25,7 +25,7 @@ func RateLimit(ratePerSec, burst float64, ips *ClientIPResolver) func(http.Handl
 			// ips == nil => nessun proxy fidato: si usa solo r.RemoteAddr
 			// (vedi ClientIPResolver: gli header di inoltro non sono mai
 			// creduti se la richiesta non arriva da un proxy configurato).
-			if !limiter.allow(ips.ClientIP(r)) {
+			if !limiter.allow(ips.RateLimitKey(r)) {
 				w.Header().Set("Retry-After", "5")
 				httpx.WriteErrorCode(w, http.StatusTooManyRequests,
 					"troppi tentativi, riprova più tardi", "rate_limited")

@@ -60,9 +60,9 @@ type Config struct {
 const foreignKeysPragma = "PRAGMA foreign_keys=ON;" // integrità referenziale (cascade su cancellazione utente)
 
 var pragmaStatements = []string{
-	"PRAGMA busy_timeout=5000;",  // attende fino a 5s prima di "database is locked"
-	"PRAGMA journal_mode=WAL;",   // lettori non bloccano lo scrittore (e viceversa)
-	"PRAGMA synchronous=NORMAL;", // sicuro in WAL, fsync solo ai checkpoint
+	"PRAGMA busy_timeout=5000;", // attende fino a 5s prima di "database is locked"
+	"PRAGMA journal_mode=WAL;",  // lettori non bloccano lo scrittore (e viceversa)
+	"PRAGMA synchronous=FULL;",  // fsync del WAL a ogni commit: un commit confermato sopravvive anche a un crash del sistema operativo, non solo del processo (con NORMAL in WAL l'ultimo commit può perdersi a crash OS, pur senza corruzione)
 	// Dopo un checkpoint il WAL viene troncato a ≤ 64 MiB invece di restare
 	// alla dimensione di picco fino al checkpoint orario. Nessun costo in
 	// memoria: cache_size 32 MiB è stato misurato senza guadagno (SCR-19).
@@ -194,7 +194,11 @@ func OpenWithConfig(cfg Config) (*sql.DB, error) {
 		}
 	}
 
-	log.Printf("database aperto via libSQL in modalità %s (WAL, synchronous=NORMAL, max_open_conns=%d): %s", mode, maxOpen, cfg.Path)
+	synchronous := "FULL"
+	if rawConnector != nil {
+		synchronous = "gestito da libSQL (replica)"
+	}
+	log.Printf("database aperto via libSQL in modalità %s (WAL, synchronous=%s, max_open_conns=%d): %s", mode, synchronous, maxOpen, cfg.Path)
 	return conn, nil
 }
 
@@ -496,12 +500,13 @@ const (
 	)`
 
 	createFoldersParentIndex     = `CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(user_id, parent_id)`
-	createFoldersDeletedAtIndex  = `CREATE INDEX IF NOT EXISTS idx_folders_deleted_at ON folders(deleted_at) WHERE deleted_at IS NOT NULL`
+	createFoldersPurgeIndex      = `CREATE INDEX IF NOT EXISTS idx_folders_tombstone_purge ON folders(synced_at) WHERE deleted_at IS NOT NULL`
 	createFoldersSyncedIndex     = `CREATE INDEX IF NOT EXISTS idx_folders_synced ON folders(user_id, synced_at, id)`
 	createNotesFolderIndex       = `CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(user_id, folder_id)`
-	createNotesDeletedAtIndex    = `CREATE INDEX IF NOT EXISTS idx_notes_deleted_at ON notes(deleted_at) WHERE deleted_at IS NOT NULL`
+	createNotesPurgeIndex        = `CREATE INDEX IF NOT EXISTS idx_notes_tombstone_purge ON notes(synced_at) WHERE deleted_at IS NOT NULL`
 	createNotesSyncedIndex       = `CREATE INDEX IF NOT EXISTS idx_notes_synced ON notes(user_id, synced_at, id)`
 	createAttachmentsSyncedIndex = `CREATE INDEX IF NOT EXISTS idx_attachments_synced ON attachments(user_id, synced_at, id)`
+	createAttachmentsPurgeIndex  = `CREATE INDEX IF NOT EXISTS idx_attachments_tombstone_purge ON attachments(synced_at) WHERE deleted_at IS NOT NULL`
 )
 
 var migrationStatements = []string{
@@ -521,19 +526,11 @@ var migrationStatements = []string{
 	// scoprire se un certo ID esiste su un altro account.
 	`CREATE TABLE IF NOT EXISTS folders ` + foldersTableColumns,
 	createFoldersParentIndex,
-	// Indice parziale: PurgeExpiredTombstones (folders_repo.go) filtra
-	// "WHERE deleted_at IS NOT NULL AND deleted_at < ?" senza user_id (è un
-	// job di manutenzione globale, non per-utente). Senza questo indice
-	// quella DELETE fa uno scan completo della tabella folders ad ogni
-	// ciclo di purge (main.go, ogni 24h); essendo parziale (solo le righe
-	// con deleted_at valorizzato, cioè i soli tombstone) resta piccolo e
-	// economico da mantenere anche sulle scritture normali di righe attive.
-	createFoldersDeletedAtIndex,
+	// L'indice parziale di purge su synced_at è creato da addSyncedAtColumns:
+	// qui la colonna potrebbe non esistere ancora su un DB pre-synced_at.
 	// Come folders: chiave primaria composita (user_id, id), vedi sopra.
 	`CREATE TABLE IF NOT EXISTS notes ` + notesTableColumns,
 	createNotesFolderIndex,
-	// Stessa motivazione di idx_folders_deleted_at, per NotesRepo.PurgeExpiredTombstones.
-	createNotesDeletedAtIndex,
 	`CREATE TABLE IF NOT EXISTS user_settings (
 		user_id       TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
 		settings_json TEXT NOT NULL,
@@ -587,6 +584,9 @@ var migrationStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_exp ON refresh_tokens(expires_at)`,
+	// PurgeRevoked filtra revoked_at IS NOT NULL AND revoked_at < ?: indice
+	// parziale sui soli token revocati/ruotati.
+	`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_revoked_purge ON refresh_tokens(revoked_at) WHERE revoked_at IS NOT NULL`,
 	// Impostazioni globali del server gestite dalla dashboard admin. Riga
 	// unica (id = 1): oggi contiene solo l'interruttore del rate limit
 	// per-utente della sync, che parte ATTIVO anche sulle installazioni
@@ -621,9 +621,7 @@ var migrationStatements = []string{
 		PRIMARY KEY (user_id, id)
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_attachments_folder ON attachments(user_id, folder_id)`,
-	createAttachmentsSyncedIndex,
 	`CREATE INDEX IF NOT EXISTS idx_attachments_sha ON attachments(user_id, sha256)`,
-	`CREATE INDEX IF NOT EXISTS idx_attachments_deleted_at ON attachments(deleted_at) WHERE deleted_at IS NOT NULL`,
 	`CREATE TABLE IF NOT EXISTS blobs (
 		user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		sha256     TEXT NOT NULL,
@@ -1096,6 +1094,11 @@ func dropRedundantIndexes(conn *sql.DB) error {
 		"idx_folders_updated",
 		"idx_notes_user",
 		"idx_notes_updated",
+		// Sostituiti dagli indici parziali di purge su synced_at: la purge
+		// confronta synced_at, non deleted_at.
+		"idx_folders_deleted_at",
+		"idx_notes_deleted_at",
+		"idx_attachments_deleted_at",
 	} {
 		if _, err := conn.Exec(`DROP INDEX IF EXISTS ` + index); err != nil {
 			return fmt.Errorf("drop index %s: %w", index, err)
@@ -1299,13 +1302,22 @@ func addNotesCreatedAtColumn(conn *sql.DB) error {
 		}
 		log.Printf("migrazione: aggiunta colonna notes.created_at mancante")
 	}
-	if _, err := conn.Exec(`UPDATE notes SET created_at = updated_at WHERE created_at = 0`); err != nil {
-		return fmt.Errorf("backfill notes.created_at: %w", err)
+	// Backfill idempotente anche se la colonna esisteva già (crash tra ALTER
+	// e UPDATE), ma solo se ci sono righe da sanare: un UPDATE a vuoto ad
+	// ogni avvio prenderebbe comunque il lock di scrittura.
+	var pending int
+	if err := conn.QueryRow(`SELECT 1 FROM notes WHERE created_at = 0 AND updated_at > 0 LIMIT 1`).Scan(&pending); err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("controllo backfill notes.created_at: %w", err)
+	} else if err == nil {
+		if _, err := conn.Exec(`UPDATE notes SET created_at = updated_at WHERE created_at = 0 AND updated_at > 0`); err != nil {
+			return fmt.Errorf("backfill notes.created_at: %w", err)
+		}
 	}
 	return nil
 }
 
-// addSyncedAtColumns aggiunge folders.synced_at / notes.synced_at.
+// addSyncedAtColumns aggiunge folders.synced_at / notes.synced_at e sana le
+// righe con synced_at = 0/NULL in folders, notes e attachments.
 //
 // PERCHÉ: il cursore di pull era confrontato con updated_at, cioè con
 // l'orologio del CLIENT che ha scritto la riga. Con clock skew (o con un
@@ -1316,11 +1328,16 @@ func addNotesCreatedAtColumn(conn *sql.DB) error {
 // solo su di esso, mentre updated_at resta usato esclusivamente per la
 // risoluzione LWW.
 //
-// Le righe preesistenti ricevono synced_at = adesso: ogni dispositivo le
-// riscaricherà una volta sola (idempotente) e ne risulta riparato anche
-// qualsiasi aggiornamento perso in passato per skew.
+// Il backfill gira anche quando la colonna esiste già: un crash tra ALTER e
+// UPDATE lasciava righe attive con synced_at = 0, invisibili per sempre a
+// ogni pull (il cursore è sempre > 0 dopo la prima sync). Le righe sanate
+// ricevono synced_at sopra l'high-water mark già consegnato (e sopra
+// l'orologio corrente): così ogni client le riceve alla prossima sync,
+// anche con cursore recente; un timestamp storico potrebbe restare dietro
+// il cursore e non essere mai consegnato. Il controllo LIMIT 1 evita una transazione
+// di scrittura a ogni avvio quando non c'è nulla da sanare.
 func addSyncedAtColumns(conn *sql.DB) error {
-	for _, table := range []string{"folders", "notes"} {
+	for _, table := range []string{"folders", "notes", "attachments"} {
 		cols, err := tableColumns(conn, table)
 		if err != nil {
 			return err
@@ -1329,17 +1346,43 @@ func addSyncedAtColumns(conn *sql.DB) error {
 			if _, err := conn.Exec(`ALTER TABLE ` + table + ` ADD COLUMN synced_at INTEGER NOT NULL DEFAULT 0`); err != nil {
 				return fmt.Errorf("alter table %s: %w", table, err)
 			}
-			if _, err := conn.Exec(`UPDATE `+table+` SET synced_at = ? WHERE synced_at = 0`, time.Now().UnixMilli()); err != nil {
+			log.Printf("migrazione: aggiunta colonna %s.synced_at", table)
+		}
+		var pending int
+		err = conn.QueryRow(`SELECT 1 FROM ` + table + ` WHERE synced_at IS NULL OR synced_at = 0 LIMIT 1`).Scan(&pending)
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("controllo backfill %s.synced_at: %w", table, err)
+		}
+		if err == nil {
+			res, err := conn.Exec(`UPDATE ` + table + `
+				SET synced_at = MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0), 1,
+					COALESCE((SELECT value FROM sync_state WHERE key = 'stamp_hwm'), 0) + 1,
+					CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+				WHERE synced_at IS NULL OR synced_at = 0`)
+			if err != nil {
 				return fmt.Errorf("backfill %s.synced_at: %w", table, err)
 			}
-			log.Printf("migrazione: aggiunta colonna %s.synced_at (backfill = ora corrente del server)", table)
+			if n, err := res.RowsAffected(); err == nil && n > 0 {
+				log.Printf("migrazione: backfill %s.synced_at su %d righe", table, n)
+			}
 		}
-		index := createNotesSyncedIndex
-		if table == "folders" {
-			index = createFoldersSyncedIndex
+		// Indici di pull e di purge: creati qui, dove synced_at esiste di
+		// sicuro anche su DB legacy. L'indice di purge è parziale su
+		// synced_at, la colonna del range "synced_at < ?" della DELETE
+		// (il vecchio indice su deleted_at non serviva il confronto).
+		var indexes []string
+		switch table {
+		case "folders":
+			indexes = []string{createFoldersSyncedIndex, createFoldersPurgeIndex}
+		case "notes":
+			indexes = []string{createNotesSyncedIndex, createNotesPurgeIndex}
+		case "attachments":
+			indexes = []string{createAttachmentsSyncedIndex, createAttachmentsPurgeIndex}
 		}
-		if _, err := conn.Exec(index); err != nil {
-			return fmt.Errorf("index %s.synced_at: %w", table, err)
+		for _, index := range indexes {
+			if _, err := conn.Exec(index); err != nil {
+				return fmt.Errorf("index %s.synced_at: %w", table, err)
+			}
 		}
 	}
 	return nil
@@ -1395,7 +1438,7 @@ func migrateCompositePrimaryKeys(conn *sql.DB) error {
 			columnsDDL: foldersTableColumns,
 			indexes: []string{
 				createFoldersParentIndex,
-				createFoldersDeletedAtIndex,
+				createFoldersPurgeIndex,
 				createFoldersSyncedIndex,
 			},
 		},
@@ -1405,7 +1448,7 @@ func migrateCompositePrimaryKeys(conn *sql.DB) error {
 			columnsDDL: notesTableColumns,
 			indexes: []string{
 				createNotesFolderIndex,
-				createNotesDeletedAtIndex,
+				createNotesPurgeIndex,
 				createNotesSyncedIndex,
 			},
 		},

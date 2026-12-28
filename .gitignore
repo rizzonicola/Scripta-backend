@@ -33,3 +33,21 @@ govulncheck.json
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Local runtime data: database, WAL/SHM sidecars and attachment blobs must
+# never be committed (they contain user notes and tokens).
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+/blobs/
+/data/
+
+# Local environment files (keep only the tracked example)
+.env.*
+!.env.example

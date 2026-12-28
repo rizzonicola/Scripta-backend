@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"notes-server/internal/db"
 	"notes-server/internal/httpx"
@@ -80,7 +81,8 @@ func (h *NotesHandler) DownloadMarkdown(w http.ResponseWriter, r *http.Request) 
 // client che supportano i nomi file internazionali. Sanitizza qui il titolo,
 // così nessun chiamante può interpolare input grezzo nell'header.
 func markdownContentDisposition(title string) string {
-	filename := sanitizeFilename(title) + ".md"
+	// Tetto complessivo ~200 byte, estensione .md inclusa e preservata.
+	filename := sanitizeFilenameWithFallback(title, "nota", maxFilenameBytes-len(".md")) + ".md"
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, filename, encodeRFC5987(filename))
 }
 
@@ -118,25 +120,98 @@ var filenameReplacer = strings.NewReplacer(
 	"\"", "-", "<", "-", ">", "-", "|", "-", "\x00", "",
 )
 
+// maxFilenameBytes è il tetto per i nomi file di download: sotto i limiti
+// dei filesystem comuni (255 byte) con margine per l'estensione.
+const maxFilenameBytes = 200
+
 // sanitizeFilename produce un nome file sicuro a partire dal titolo di una
 // nota: rimuove i separatori di percorso e i caratteri tipicamente non validi
 // nei nomi file su Windows/macOS/Linux, e ricade su "nota" se il titolo,
 // dopo la pulizia, risultasse vuoto.
 func sanitizeFilename(title string) string {
-	title = strings.TrimSpace(title)
+	return sanitizeFilenameWithFallback(title, "nota", maxFilenameBytes)
+}
+
+// sanitizeFilenameWithFallback è la sanitizzazione comune per note e
+// allegati; cambia solo il fallback per i nomi che si svuotano ("nota" per
+// le note, "blob" per gli allegati senza nome).
+func sanitizeFilenameWithFallback(name, fallback string, maxBytes int) string {
+	name = strings.TrimSpace(name)
 	// I caratteri di controllo (CR/LF inclusi) non possono finire in un
 	// header HTTP: senza questa rimozione un titolo come "x\r\nSet-Cookie:"
 	// verrebbe interpolato in Content-Disposition e potrebbe iniettare
 	// header aggiuntivi (response splitting) se il server non li rifiuta.
-	title = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+	// Via anche controlli bidi e zero-width: un nome come "foto\u202egnp.exe"
+	// si legge al contrario a schermo e maschera la vera estensione.
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f ||
+			(r >= 0x202a && r <= 0x202e) || // bidi embedding/override
+			(r >= 0x2066 && r <= 0x2069) || // bidi isolates
+			(r >= 0x200b && r <= 0x200f) || // zero-width + LRM/RLM
+			r == 0xfeff {
 			return -1
 		}
 		return r
-	}, title)
-	title = filenameReplacer.Replace(title)
-	if title == "" {
-		title = "nota"
+	}, name)
+	name = filenameReplacer.Replace(name)
+	// Niente punto o spazio finale: Windows li rimuove in silenzio e il nome
+	// salvato non coinciderebbe con quello mostrato.
+	name = strings.TrimRight(name, ". ")
+	if name == "" {
+		return fallback
 	}
-	return title
+	name = capFilenameBytes(name, maxBytes)
+	name = strings.TrimRight(name, ". ")
+	if name == "" {
+		return fallback
+	}
+	if isWindowsReservedName(name) {
+		name = capFilenameBytes("_"+name, maxBytes)
+	}
+	return name
+}
+
+// capFilenameBytes tronca a maxBytes senza spezzare una sequenza UTF-8 e
+// preservando l'estensione finale (se ragionevole), così "lungo….pdf"
+// resta un .pdf anche dopo il taglio.
+func capFilenameBytes(name string, maxBytes int) string {
+	if maxBytes <= 0 || len(name) <= maxBytes {
+		return name
+	}
+	ext := ""
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 && len(name)-dot <= 16 {
+		ext = name[dot:]
+	}
+	stem := name[:len(name)-len(ext)]
+	budget := maxBytes - len(ext)
+	if budget < 0 {
+		budget = 0
+		ext = ""
+	}
+	if len(stem) > budget {
+		stem = stem[:budget]
+		// Indietro fino a un confine di runa valido.
+		for len(stem) > 0 && !utf8.ValidString(stem) {
+			stem = stem[:len(stem)-1]
+		}
+	}
+	return stem + ext
+}
+
+// isWindowsReservedName riconosce i nomi device riservati di Windows
+// (CON, PRN, AUX, NUL, COM1-9, LPT1-9), anche con estensione ("nul.txt").
+func isWindowsReservedName(name string) bool {
+	base := name
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	base = strings.ToUpper(strings.TrimRight(base, ". "))
+	switch base {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) {
+		return base[3] >= '1' && base[3] <= '9'
+	}
+	return false
 }

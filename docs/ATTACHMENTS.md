@@ -103,7 +103,7 @@ Funzione disattivata: `404 {"error":"...","code":"attachments_disabled"}` (vale 
 
 ### 3.4 Rifiuti (422)
 Elementi di `rejected[]` con `kind: "attachment"` e `reason` ∈
-`invalid_id`, `invalid_folder_id`, `invalid_created_at`, `invalid_kind`, `invalid_mime`, `invalid_size`, `invalid_sha256`, `blob_missing`.
+`invalid_id`, `invalid_folder_id`, `invalid_created_at`, `invalid_updated_at`, `invalid_kind`, `invalid_mime`, `invalid_size`, `invalid_sha256`, `blob_missing`.
 Il batch è atomico: un solo rifiuto ⇒ rollback totale (come oggi). Il client ripara (§7.4) e riprova.
 
 ---
@@ -130,6 +130,11 @@ Tutte richiedono `Authorization: Bearer <JWT>` (stesso middleware `RequireJWT`) 
 | `413` | `size > max_file_bytes` | code `file_too_large` |
 | `415` | `mime` suggerito non ammesso | code `unsupported_media_type` |
 | `429` | troppe sessioni aperte (max 8 per utente) oppure rate limit | code `too_many_uploads` / `rate_limited` (+ `Retry-After`) |
+| `422` | blob esistente ma `size` dichiarata diversa da quella registrata (`mime` è solo un hint: se sbagliato, `exists` riporta il MIME vero) | code `invalid_size` |
+
+Se la riga blob esiste ma il file su disco manca, ha dimensione incoerente o il suo SHA-256 non coincide (corruzione anche a parità di dimensione),
+il server **non** risponde `exists`: apre una sessione normale di re-upload
+(guarigione), senza contare la quota due volte.
 
 `upload_id`: 32 caratteri esadecimali casuali (128 bit, `crypto/rand`).
 
@@ -140,7 +145,7 @@ Tutte richiedono `Authorization: Bearer <JWT>` (stesso middleware `RequireJWT`) 
 
 ### 4.3 Inviare un blocco
 `PATCH /api/v1/blobs/upload?id=<upload_id>`
-Header obbligatori: `Upload-Offset: <n>`, `Content-Type: application/offset+octet-stream`, `Content-Length` (obbligatorio; `411 length_required` se manca). Body: da `1` a `max_chunk_bytes` byte.
+Header obbligatori: `Upload-Offset: <n>`, `Content-Type: application/offset+octet-stream` (parametri e maiuscole nel media type sono tollerati), `Content-Length` (obbligatorio; `411 length_required` se manca, es. chunked; `Content-Length: 0` esplicito → `400 invalid_request`). Body: da `1` a `max_chunk_bytes` byte. Se la lettura si interrompe a metà ma i byte ricevuti sono stati salvati, la risposta è `409 offset_mismatch` con header `Upload-Offset` aggiornato: il client riallinea e continua, l'upload non è perso.
 
 | Esito | Quando |
 |---|---|
@@ -167,6 +172,7 @@ L'offset reale è **sempre** la dimensione del file parziale su disco (fonte di 
 - `200` oppure `206` (supporto completo `Range`/`If-Range` via `http.ServeContent`);
 - header: `Content-Type: <mime rilevato>`, `Content-Length`, `Accept-Ranges: bytes`, `ETag: "<sha256>"`, `Content-Disposition: attachment; filename*=UTF-8''<nome ripulito>` (se noto dalla riga allegato, altrimenti `blob`), `Content-Security-Policy: default-src 'none'; sandbox`, `X-Content-Type-Options: nosniff` (già globale);
 - `404 blob_not_found` se non esiste **per quell'utente** (anche se esiste per un altro);
+- `500` generico se il file su disco è incoerente con la dimensione registrata (byte corrotti non vengono mai serviti con ETag SHA); il re-upload via §4.1 guarisce il blob;
 - `400 invalid_request` se `sha256` non è esadecimale di 64 caratteri (nessun percorso viene mai costruito con input non validato).
 
 ### 4.6 Rilevamento del tipo (server, sui byte; il Content-Type del client non è mai creduto)

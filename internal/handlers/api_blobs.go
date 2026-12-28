@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"strconv"
@@ -213,15 +214,55 @@ func (h *BlobHandler) createUpload(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	repo := db.NewBlobsRepo(h.SQLDB)
+	// healing: riga blob presente ma file assente/corrotto su disco. Non si
+	// risponde "exists" (il client salterebbe l'upload e resterebbe senza
+	// contenuto): si apre una sessione normale e al finalize il file viene
+	// ricreato/sostituito. La quota non va contata due volte: la riga è già
+	// dentro l'usage.
+	healing := false
 	if existing, err := repo.GetBlob(ctx, userID, body.SHA256); err != nil {
 		log.Printf("blob: errore verifica esistenza hash %s: %v", body.SHA256[:8], err)
 		httpx.WriteError(w, http.StatusInternalServerError, "errore verifica file")
 		return
 	} else if existing != nil {
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{
-			"status": "exists", "sha256": existing.SHA256, "size": existing.SizeBytes, "mime": existing.Mime,
-		})
-		return
+		// Dichiarazioni incoerenti con la riga registrata: errore esplicito
+		// invece di un "exists" che farebbe credere al client di avere un
+		// file diverso da quello indicizzato (stessi code del piano di
+		// controllo, docs/ATTACHMENTS.md §3.4).
+		if body.Size != existing.SizeBytes {
+			httpx.WriteErrorCode(w, http.StatusUnprocessableEntity, "dimensione incoerente con il file registrato", "invalid_size")
+			return
+		}
+		// body.MIME è solo un suggerimento (contratto §4.1): un hint
+		// sbagliato non blocca il client, la risposta exists riporta il
+		// MIME registrato rilevato sui byte.
+		info, statErr := h.Store.StatFinal(userID, body.SHA256)
+		verified := false
+		if statErr == nil && info.Size() == existing.SizeBytes {
+			// Anche corruzione a parità di dimensione (bit-rot, restore
+			// parziale): exists solo se l'hash del file coincide.
+			okHash, herr := h.Store.VerifyFinal(userID, body.SHA256)
+			if herr != nil {
+				log.Printf("blob: verifica hash %s fallita (%T)", body.SHA256[:8], herr)
+				httpx.WriteError(w, http.StatusInternalServerError, "errore verifica file")
+				return
+			}
+			verified = okHash
+		}
+		switch {
+		case verified:
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{
+				"status": "exists", "sha256": existing.SHA256, "size": existing.SizeBytes, "mime": existing.Mime,
+			})
+			return
+		case statErr == nil || errors.Is(statErr, os.ErrNotExist):
+			log.Printf("blob: riga senza file valido %s/%s, consentito re-upload", userID, body.SHA256[:8])
+			healing = true
+		default:
+			log.Printf("blob: verifica file %s fallita (%T)", body.SHA256[:8], statErr)
+			httpx.WriteError(w, http.StatusInternalServerError, "errore verifica file")
+			return
+		}
 	}
 
 	now := h.now().Unix()
@@ -280,7 +321,11 @@ func (h *BlobHandler) createUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		quota := status.StorageQuotaBytes
-		if usage > quota || pending > quota-usage || body.Size > quota-usage-pending {
+		reserve := body.Size
+		if healing {
+			reserve = 0 // già conteggiato nell'usage tramite la riga blob
+		}
+		if usage > quota || pending > quota-usage || reserve > quota-usage-pending {
 			httpx.WriteErrorCode(w, http.StatusConflict, "quota di archiviazione esaurita", "quota_exceeded")
 			return
 		}
@@ -375,12 +420,20 @@ func (h *BlobHandler) patchUpload(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	offsetHeader := r.Header.Get("Upload-Offset")
 	offset, err := strconv.ParseInt(offsetHeader, 10, 64)
-	if !blobs.IsUploadID(id) || err != nil || offset < 0 || r.Header.Get("Content-Type") != "application/offset+octet-stream" {
+	// Content-Type con parametri o case diverso è lo stesso media type.
+	mediaType, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if !blobs.IsUploadID(id) || err != nil || offset < 0 || mediaErr != nil || !strings.EqualFold(mediaType, "application/offset+octet-stream") {
 		httpx.WriteErrorCode(w, http.StatusBadRequest, "header upload non validi", "invalid_request")
 		return
 	}
-	if r.ContentLength <= 0 {
+	if r.ContentLength < 0 {
+		// Chunked / lunghezza ignota: il contratto richiede Content-Length.
 		httpx.WriteErrorCode(w, http.StatusLengthRequired, "Content-Length obbligatorio", "length_required")
+		return
+	}
+	if r.ContentLength == 0 {
+		// Body vuoto esplicito: il contratto prevede blocchi da 1 byte in su.
+		httpx.WriteErrorCode(w, http.StatusBadRequest, "blocco upload vuoto", "invalid_request")
 		return
 	}
 	if r.ContentLength > maxChunkBytes {
@@ -493,7 +546,16 @@ func (h *BlobHandler) patchUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if readErr != nil {
-		writeChunkReadError(w)
+		// Progresso parziale salvato su disco: il client deve riallinearsi
+		// al nuovo offset, come per un offset_mismatch (§4.3/§7.3 del
+		// contratto), non ripartire dall'offset che credeva corrente.
+		newOffset := current + int64(n)
+		now := h.now().Unix()
+		if err := repo.TouchUpload(r.Context(), id, now, now+int64(h.uploadTTL().Seconds())); err != nil {
+			log.Printf("blob: touch sessione dopo blocco parziale %s: %v", shortUploadID(id), err)
+		}
+		w.Header().Set("Upload-Offset", strconv.FormatInt(newOffset, 10))
+		httpx.WriteErrorCode(w, http.StatusConflict, "blocco upload incompleto, offset aggiornato", "offset_mismatch")
 		return
 	}
 	newOffset := current + int64(n)
@@ -570,7 +632,13 @@ func (h *BlobHandler) finalizeUpload(ctx context.Context, w http.ResponseWriter,
 			httpx.WriteError(w, http.StatusInternalServerError, "errore calcolo spazio occupato")
 			return
 		}
-		if usage > status.StorageQuotaBytes || u.SizeBytes > status.StorageQuotaBytes-usage {
+		// Guarigione di un blob già indicizzato: la sua dimensione è già
+		// nell'usage, non va addebitata una seconda volta.
+		additional := u.SizeBytes
+		if existing, err := db.NewBlobsRepo(h.SQLDB).GetBlob(ctx, userID, u.SHA256); err == nil && existing != nil && existing.SizeBytes == u.SizeBytes {
+			additional = 0
+		}
+		if usage > status.StorageQuotaBytes || additional > status.StorageQuotaBytes-usage {
 			h.cleanupFailedUpload(u.ID)
 			httpx.WriteErrorCode(w, http.StatusConflict, "quota di archiviazione esaurita", "quota_exceeded")
 			return
@@ -741,6 +809,13 @@ func (h *BlobHandler) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	if info.Size() != blob.SizeBytes {
+		// File corrotto/troncato: non servire byte diversi da quelli
+		// indicizzati con un ETag che dichiara lo SHA originale.
+		log.Printf("blob: dimensione su disco incoerente %s/%s: %d != %d", userID, sha[:8], info.Size(), blob.SizeBytes)
+		httpx.WriteError(w, http.StatusInternalServerError, "errore lettura file")
+		return
+	}
 	name, err := db.NewAttachmentsRepo(h.SQLDB).NameBySHA(r.Context(), userID, sha)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "errore lettura nome allegato")
@@ -760,10 +835,7 @@ func (h *BlobHandler) Download(w http.ResponseWriter, r *http.Request) {
 }
 
 func attachmentContentDisposition(name string) string {
-	filename := sanitizeFilename(name)
-	if name == "" {
-		filename = "blob"
-	}
+	filename := sanitizeFilenameWithFallback(name, "blob", maxFilenameBytes)
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, filename, encodeRFC5987(filename))
 }
 

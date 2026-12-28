@@ -399,6 +399,7 @@
           <h1 data-i18n="statsUsers">Utenti</h1>
           <p data-i18n="brandSubtitle">Gestione utenti e stato del server</p>
         </div>
+        {{if .HasSearch}}<p class="hint" data-i18n="statsSearchResults">Valori relativi ai risultati della ricerca</p>{{end}}
         <dl class="metrics">
           <div class="metric">
             <dt data-i18n="statsUsers">Utenti</dt>
@@ -511,7 +512,7 @@
                       <form class="inline-form" method="POST" action="/admin/users/storage-quota">
                         <input type="hidden" name="user_id" value="{{.ID}}" />
                         <input type="hidden" name="q" value="{{$.SearchQuery}}" />
-                        <input id="quota-{{.ID}}" type="number" name="quota_mb" value="{{.QuotaMB}}" min="0" step="0.1"
+                        <input id="quota-{{.ID}}" type="number" name="quota_mb" value="{{.QuotaMB}}" min="0" step="any"
                           inputmode="decimal" data-i18n-placeholder="quotaMBPlaceholder"
                           placeholder="MB (0 = illimitato)" required />
                         <button type="submit" class="btn secondary small" data-i18n="saveBtn">Salva</button>
@@ -567,7 +568,7 @@
                 <noscript><button type="submit" class="btn small" data-i18n="saveBtn">Salva</button></noscript>
               </form>
             </div>
-            <p class="hint" data-i18n="rateLimitDesc">Limite per-utente applicato a POST /api/v1/sync. Le esenzioni per-utente restano valide anche quando il limite globale è attivo.</p>
+            <p class="hint" data-i18n="rateLimitDesc">Limite per-utente applicato a sincronizzazione, reset dell’ordinamento e upload/download degli allegati. Le esenzioni per-utente restano valide anche quando il limite globale è attivo.</p>
           </section>
 
           <section class="panel" id="create-user" aria-labelledby="create-title">
@@ -592,7 +593,7 @@
         <summary data-i18n="infoHeading">Crediti e informazioni</summary>
         <div class="info-body">
           <div>
-            <p><strong>Scripta Notes Server</strong> — v2.1.0 (Go 1.26+)</p>
+            <p><strong>Scripta Notes Server</strong> — v2.2.0 (Go 1.26.12)</p>
             <p data-i18n="license">Licenza: <strong>GNU General Public License v3.0 (GPL-3.0)</strong></p>
           </div>
           <div>
@@ -656,8 +657,9 @@
         statsActive: 'Attivi',
         statsBlocked: 'Bloccati',
         statsExempt: 'Esenti rate limit',
+        statsSearchResults: 'Valori relativi ai risultati della ricerca',
         rateLimitTitle: 'Rate limit sincronizzazione',
-        rateLimitDesc: 'Limite per-utente applicato a POST /api/v1/sync. Le esenzioni per-utente restano valide anche quando il limite globale è attivo.',
+        rateLimitDesc: 'Limite per-utente applicato a sincronizzazione, reset dell’ordinamento e upload/download degli allegati. Le esenzioni per-utente restano valide anche quando il limite globale è attivo.',
         rateLimitOn: 'Attivo',
         rateLimitOff: 'Disattivato',
         rateLimitToggleLabel: 'Attiva o disattiva il rate limit',
@@ -739,8 +741,9 @@
         statsActive: 'Active',
         statsBlocked: 'Blocked',
         statsExempt: 'Rate limit exempt',
+        statsSearchResults: 'Values for the search results',
         rateLimitTitle: 'Sync rate limit',
-        rateLimitDesc: 'Per-user limit applied to POST /api/v1/sync. Per-user exemptions remain valid while the global limit is on.',
+        rateLimitDesc: 'Per-user limit applied to sync, ordering reset and attachment upload/download. Per-user exemptions remain valid while the global limit is on.',
         rateLimitOn: 'On',
         rateLimitOff: 'Off',
         rateLimitToggleLabel: 'Enable or disable the rate limit',
@@ -822,8 +825,9 @@
         statsActive: 'Actifs',
         statsBlocked: 'Bloqués',
         statsExempt: 'Exemptés du rate limit',
+        statsSearchResults: 'Valeurs pour les résultats de la recherche',
         rateLimitTitle: 'Rate limit de synchronisation',
-        rateLimitDesc: 'Limite par utilisateur appliquée à POST /api/v1/sync. Les exemptions restent valides tant que la limite globale est active.',
+        rateLimitDesc: 'Limite par utilisateur appliquée à la synchronisation, à la réinitialisation de l’ordre et au téléversement/téléchargement des pièces jointes. Les exemptions restent valides tant que la limite globale est active.',
         rateLimitOn: 'Actif',
         rateLimitOff: 'Désactivé',
         rateLimitToggleLabel: 'Activer ou désactiver le rate limit',
@@ -988,6 +992,26 @@
     });
 
     document.addEventListener('keydown', function (ev) {
+      var modal = document.getElementById('confirm-modal');
+      if (modal && modal.classList.contains('open') && ev.key === 'Tab') {
+        // Focus trap: Tab/Shift+Tab restano dentro la modale.
+        var focusable = modal.querySelectorAll('button:not([disabled])');
+        if (focusable.length) {
+          var first = focusable[0];
+          var last = focusable[focusable.length - 1];
+          if (ev.shiftKey && document.activeElement === first) {
+            ev.preventDefault();
+            last.focus();
+          } else if (!ev.shiftKey && document.activeElement === last) {
+            ev.preventDefault();
+            first.focus();
+          } else if (!modal.contains(document.activeElement)) {
+            ev.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
       if (ev.key === 'Escape') {
         closeConfirm(true);
         document.querySelectorAll('details.manage[open]').forEach(function (details) {

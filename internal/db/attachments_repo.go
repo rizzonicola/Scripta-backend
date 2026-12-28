@@ -114,40 +114,30 @@ func (r *AttachmentsRepo) ListSyncedBetween(ctx context.Context, userID string, 
 // senza statistiche, partiva da attachments e scandiva tutti gli allegati
 // dell'utente (misurato 6,4 ms su 20.000; con CROSS JOIN 0,001 ms).
 const cascadeFromDeletedFoldersSQL = `
-	SELECT a.id FROM folders f CROSS JOIN attachments a
+	SELECT a.rowid FROM folders f CROSS JOIN attachments a
 	ON a.user_id = f.user_id AND a.folder_id = f.id
 	WHERE f.user_id = ? AND f.synced_at = ? AND f.deleted_at IS NOT NULL
 	AND a.deleted_at IS NULL`
 
 // CascadeFromDeletedFolders tombstonizza gli allegati nelle cartelle cancellate in questa sync.
+// Un solo UPDATE set-based (prima: una SELECT degli id più un ForceSet per
+// allegato, N+1 statement dentro la transazione di scrittura). La sottoquery
+// è la stessa di cascadeFromDeletedFoldersSQL, con lo stesso piano CROSS
+// JOIN; semantica identica: name azzerato, updated_at = synced_at =
+// deleted_at = now, solo righe ancora attive dell'utente.
 func (r *AttachmentsRepo) CascadeFromDeletedFolders(ctx context.Context, userID string, now int64) (int, error) {
-	rows, err := r.db.QueryContext(ctx, cascadeFromDeletedFoldersSQL, userID, now)
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE attachments SET name = '', updated_at = ?, synced_at = ?, deleted_at = ?
+		WHERE rowid IN (`+cascadeFromDeletedFoldersSQL+`)`,
+		now, now, now, userID, now)
 	if err != nil {
 		return 0, err
 	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return 0, err
-		}
-		ids = append(ids, id)
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
 	}
-	rowsErr := rows.Err()
-	closeErr := rows.Close()
-	if rowsErr != nil {
-		return 0, rowsErr
-	}
-	if closeErr != nil {
-		return 0, closeErr
-	}
-	for _, id := range ids {
-		if err := r.ForceSet(ctx, userID, id, now, now, now); err != nil {
-			return 0, err
-		}
-	}
-	return len(ids), nil
+	return int(n), nil
 }
 
 // TombstonedSHAsAt raccoglie gli hash cancellati nello stamp assegnato alla sync.
@@ -184,4 +174,11 @@ func (r *AttachmentsRepo) NameBySHA(ctx context.Context, userID, sha string) (st
 // PurgeExpiredTombstones elimina i tombstone oltre la finestra di retention.
 func (r *AttachmentsRepo) PurgeExpiredTombstones(ctx context.Context, olderThan int64) (int64, error) {
 	return purgeExpiredTombstones(ctx, r.db, "attachments", olderThan)
+}
+
+// LWWState restituisce updated_at e stato tombstone della riga sul server,
+// senza leggerne il contenuto. found=false se la riga non esiste per questo
+// utente.
+func (r *AttachmentsRepo) LWWState(ctx context.Context, userID, id string) (updatedAt int64, deleted, found bool, err error) {
+	return lwwState(ctx, r.db, "attachments", userID, id)
 }

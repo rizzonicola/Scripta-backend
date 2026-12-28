@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"io"
@@ -95,8 +96,8 @@ const (
 // viaggiano qui; i relativi byte restano fuori banda nello store blob.
 type SyncHandler struct {
 	SQLDB   *sql.DB
-	Folders *db.FoldersRepo // bound a SQLDB, usato per la query di pull dopo il commit
-	Notes   *db.NotesRepo   // bound a SQLDB, usato per la query di pull dopo il commit
+	Folders *db.FoldersRepo // bound a SQLDB (compatibilità; la pull usa una tx di lettura)
+	Notes   *db.NotesRepo   // bound a SQLDB (compatibilità; la pull usa una tx di lettura)
 
 	// MaxBodyBytes limita la dimensione del body accettato da Sync tramite
 	// http.MaxBytesReader. Se zero, NewSyncHandler applica il default.
@@ -368,6 +369,118 @@ func normalizeNoteTimestamps(createdAt, updatedAt, serverNow int64) (int64, int6
 	return created, updated
 }
 
+// normalizeUpdatedDeleted valida e corregge updated_at/deleted_at di un
+// record in push. Regole:
+//   - deleted_at presente ma <= 0: rifiuto invalid_updated_at (un tombstone
+//     senza istante di cancellazione non è interpretabile);
+//   - record attivo con updated_at <= 0 (assente): rifiuto
+//     invalid_updated_at. Prima veniva promosso a "adesso" e vinceva il LWW
+//     contro qualunque versione legittima;
+//   - tombstone con updated_at <= 0 ma deleted_at valido (record legacy
+//     sporco): updated_at = deleted_at, così la cancellazione resta
+//     applicabile invece di bloccare l'intero batch;
+//   - timestamp futuri oltre MaxClockSkew: riportati a serverNow.
+func normalizeUpdatedDeleted(updatedAt int64, deletedAt *int64, serverNow int64) (int64, *int64, string) {
+	if deletedAt != nil {
+		if *deletedAt <= 0 {
+			return 0, nil, "invalid_updated_at"
+		}
+		d, _ := clampClientTime(*deletedAt, serverNow)
+		if updatedAt <= 0 {
+			return d, &d, ""
+		}
+		updated, _ := clampClientTime(updatedAt, serverNow)
+		return updated, &d, ""
+	}
+	if updatedAt <= 0 {
+		return 0, nil, "invalid_updated_at"
+	}
+	updated, _ := clampClientTime(updatedAt, serverNow)
+	return updated, nil, ""
+}
+
+// sanitizeCreatedAt ricava created_at per un tombstone legacy con
+// created_at <= 0 (o assente): la cancellazione non deve essere bloccata da
+// un campo che per un tombstone non serve più a nessuno. Per i record attivi
+// created_at resta obbligatorio e viene rifiutato dal chiamante.
+func sanitizeCreatedAt(createdAt, updatedAt int64, deletedAt *int64, serverNow int64) int64 {
+	if createdAt <= 0 && deletedAt != nil {
+		createdAt = updatedAt
+		if *deletedAt > createdAt {
+			createdAt = *deletedAt
+		}
+	}
+	created, _ := normalizeNoteTimestamps(createdAt, updatedAt, serverNow)
+	return created
+}
+
+// rejectedID è l'ID da restituire nel 422: INTERO se è un ID valido (il
+// client deve poter individuare il record da riparare: troncare a 32 byte
+// mutilava gli UUID da 36), troncato solo per ID invalidi, che possono
+// essere arbitrariamente lunghi e non identificano nessun record reale.
+func rejectedID(id string) string {
+	if validID(id) {
+		return id
+	}
+	return truncateForLog(id)
+}
+
+// lwwTouchRepo è il minimo che serve per ri-consegnare una versione
+// vincente: stato LWW sul server + touch del cursore di pull.
+type lwwTouchRepo interface {
+	LWWState(ctx context.Context, userID, id string) (updatedAt int64, deleted, found bool, err error)
+	TouchSynced(ctx context.Context, userID, id string, syncedAt int64) error
+}
+
+// touchIfLWWLoser verifica se sul server esiste già una versione con
+// updated_at maggiore di quello (già corretto) del client: in quel caso il
+// push ha perso il LWW, la versione vincente viene ri-consegnata nella pull
+// (TouchSynced) e il record NON deve far rifiutare l'intero batch per un
+// problema (blob mancante, cartella inesistente o tombstone, ...) che
+// riguarda solo la copia perdente. Restituisce true se era un perdente.
+func touchIfLWWLoser(ctx context.Context, repo lwwTouchRepo, userID, id string, clientUpdatedAt, now int64) (bool, error) {
+	serverUpdatedAt, _, found, err := repo.LWWState(ctx, userID, id)
+	if err != nil || !found || serverUpdatedAt <= clientUpdatedAt {
+		return false, err
+	}
+	if err := repo.TouchSynced(ctx, userID, id, now); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// folderStateCache memoizza, per la durata di un batch, esistenza e stato
+// tombstone delle cartelle referenziate da note/allegati: le cartelle del
+// batch sono già state applicate e note/allegati non le modificano, quindi
+// lo stato non cambia durante il batch.
+type folderStateCache struct {
+	repo   *db.FoldersRepo
+	userID string
+	states map[string]folderState
+}
+
+type folderState struct {
+	found   bool
+	deleted bool
+}
+
+func newFolderStateCache(repo *db.FoldersRepo, userID string) *folderStateCache {
+	return &folderStateCache{repo: repo, userID: userID, states: make(map[string]folderState)}
+}
+
+func (c *folderStateCache) lookup(ctx context.Context, folderID string) (folderState, error) {
+	if state, ok := c.states[folderID]; ok {
+		return state, nil
+	}
+	_, deleted, found, err := c.repo.LWWState(ctx, c.userID, folderID)
+	if err != nil {
+		return folderState{}, err
+	}
+	state := folderState{found: found, deleted: deleted}
+	c.states[folderID] = state
+	return state, nil
+}
+
 func validID(id string) bool {
 	if id == "" || len(id) > maxIDLen {
 		return false
@@ -453,7 +566,7 @@ func (h *SyncHandler) authorizeSyncRequest(w http.ResponseWriter, r *http.Reques
 //     batch: il client non riceve server_time e non avanza il cursore.
 //
 // L'intero push (incluse le cascate) avviene dentro un'unica transazione
-// esplicita: un solo fsync a fine batch (con synchronous=NORMAL + WAL) e
+// esplicita: un solo fsync a fine batch (con synchronous=FULL + WAL) e
 // atomicità sui metadati dell'intera richiesta.
 func (h *SyncHandler) Sync(w http.ResponseWriter, r *http.Request) {
 	userID, ok := h.authorizeSyncRequest(w, r)
@@ -981,40 +1094,63 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 		return *stop
 	}
 
+	folderStates := newFolderStateCache(foldersTx, userID)
 	for _, nc := range req.Notes {
 		if ctx.Err() != nil {
 			return syncResult{aborted: true}
 		}
 		if !validID(nc.ID) {
-			rejected = append(rejected, models.RejectedItem{Kind: "note", ID: truncateForLog(nc.ID), Reason: "invalid_id"})
+			rejected = append(rejected, models.RejectedItem{Kind: "note", ID: rejectedID(nc.ID), Reason: "invalid_id"})
 			continue
 		}
 		if nc.FolderID != nil && !validID(*nc.FolderID) {
 			rejected = append(rejected, models.RejectedItem{Kind: "note", ID: nc.ID, Reason: "invalid_folder_id"})
 			continue
 		}
-		if nc.CreatedAt <= 0 {
+		updatedAt, deletedAt, reason := normalizeUpdatedDeleted(nc.UpdatedAt, nc.DeletedAt, now)
+		if reason != "" {
+			rejected = append(rejected, models.RejectedItem{Kind: "note", ID: nc.ID, Reason: reason})
+			continue
+		}
+		// created_at è obbligatorio per una nota attiva; un tombstone legacy
+		// con created_at sporco viene sanificato (vedi sanitizeCreatedAt).
+		if deletedAt == nil && nc.CreatedAt <= 0 {
 			rejected = append(rejected, models.RejectedItem{Kind: "note", ID: nc.ID, Reason: "invalid_created_at"})
 			continue
+		}
+		createdAt := sanitizeCreatedAt(nc.CreatedAt, updatedAt, deletedAt, now)
+		// Una nota attiva in una cartella tombstone (o inesistente) sarebbe uno
+		// zombie invisibile: rifiuto onesto e riparabile (il client la sposta
+		// in radice), salvo che il push abbia già perso il LWW, nel qual caso
+		// il client riceve la versione vincente e il batch non si blocca.
+		if deletedAt == nil && nc.FolderID != nil {
+			state, err := folderStates.lookup(ctx, *nc.FolderID)
+			if err != nil {
+				log.Printf("sync: errore lettura cartella nota %s: %v", nc.ID, err)
+				return failure(http.StatusInternalServerError, "errore elaborazione nota")
+			}
+			if !state.found || state.deleted {
+				loser, err := touchIfLWWLoser(ctx, notesTx, userID, nc.ID, updatedAt, now)
+				if err != nil {
+					log.Printf("sync: errore verifica LWW nota %s: %v", nc.ID, err)
+					return failure(http.StatusInternalServerError, "errore elaborazione nota")
+				}
+				if loser {
+					continue
+				}
+				rejected = append(rejected, models.RejectedItem{Kind: "note", ID: nc.ID, Reason: "invalid_folder_id"})
+				continue
+			}
 		}
 		title := nc.Title
 		if utf8.RuneCountInString(title) > maxTitleLen {
 			title = string([]rune(title)[:maxTitleLen])
 		}
-		// created_at è obbligatorio. Un createdAt futuro viene corretto e, in
-		// ogni caso, non può superare updated_at (una nota non può essere
-		// creata dopo la sua ultima modifica).
-		createdAt, updatedAt := normalizeNoteTimestamps(nc.CreatedAt, nc.UpdatedAt, now)
-		var deletedAt *int64
-		if nc.DeletedAt != nil {
-			d, _ := clampClientTime(*nc.DeletedAt, now)
-			deletedAt = &d
+		content := nc.Content
+		if deletedAt != nil {
 			// Il testo di un tombstone non serve più a nessun client: non
 			// deve occupare spazio né restare fuori dal conteggio della quota.
 			title = ""
-		}
-		content := nc.Content
-		if deletedAt != nil {
 			content = ""
 		}
 		note := &models.Note{
@@ -1034,6 +1170,14 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 		won, err := notesTx.UpsertLWW(ctx, note)
 		if err != nil {
 			if db.IsOwnershipViolation(err) {
+				loser, lerr := touchIfLWWLoser(ctx, notesTx, userID, nc.ID, updatedAt, now)
+				if lerr != nil {
+					log.Printf("sync: errore verifica LWW nota %s: %v", nc.ID, lerr)
+					return failure(http.StatusInternalServerError, "errore elaborazione nota")
+				}
+				if loser {
+					continue
+				}
 				rejected = append(rejected, models.RejectedItem{Kind: "note", ID: nc.ID, Reason: "invalid_folder_id"})
 				continue
 			}
@@ -1056,53 +1200,133 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 				return syncResult{aborted: true}
 			}
 			if reason := validateAttachmentDTO(dto, h.AttachmentMaxBytes); reason != "" {
-				rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: truncateForLog(dto.ID), Reason: reason})
+				// Un record che ha già perso il LWW non deve avvelenare il batch
+				// per i suoi campi sporchi: il client riceve la vincente.
+				if validID(dto.ID) && dto.UpdatedAt > 0 {
+					switch reason {
+					case "invalid_kind", "invalid_mime", "invalid_size", "invalid_sha256":
+						updatedAt, _ := clampClientTime(dto.UpdatedAt, now)
+						loser, err := touchIfLWWLoser(ctx, attachmentsTx, userID, dto.ID, updatedAt, now)
+						if err != nil {
+							log.Printf("sync: errore verifica LWW allegato %s: %v", dto.ID, err)
+							return failure(http.StatusInternalServerError, "errore elaborazione allegato")
+						}
+						if loser {
+							continue
+						}
+					}
+				}
+				rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: rejectedID(dto.ID), Reason: reason})
 				continue
 			}
+			updatedAt, deletedAt, _ := normalizeUpdatedDeleted(dto.UpdatedAt, dto.DeletedAt, now)
+			createdAt := sanitizeCreatedAt(dto.CreatedAt, updatedAt, deletedAt, now)
 			name := normalizeAttachmentName(dto.Name)
-			createdAt, updatedAt := normalizeNoteTimestamps(dto.CreatedAt, dto.UpdatedAt, now)
-			var deletedAt *int64
-			if dto.DeletedAt != nil {
-				d, _ := clampClientTime(*dto.DeletedAt, now)
-				deletedAt = &d
+			kind, mime, sizeBytes, sha256 := dto.Kind, dto.Mime, dto.SizeBytes, dto.SHA256
+			if deletedAt != nil {
 				name = ""
+				// Tombstone legacy: kind/mime/size/sha possono essere sporchi e
+				// non vengono validati. Se la riga esiste, i metadati veri sono
+				// quelli sul server (lo sha serve a rilasciare il blob); se non
+				// esiste, i campi invalidi vengono neutralizzati invece di
+				// persistere valori che nessun client saprebbe interpretare.
+				existing, err := attachmentsTx.Get(ctx, userID, dto.ID)
+				if err != nil {
+					log.Printf("sync: errore lettura allegato %s: %v", dto.ID, err)
+					return failure(http.StatusInternalServerError, "errore elaborazione allegato")
+				}
+				if existing != nil {
+					kind, mime, sizeBytes, sha256 = existing.Kind, existing.Mime, existing.SizeBytes, existing.SHA256
+					if dto.CreatedAt <= 0 && existing.CreatedAt > 0 {
+						createdAt = existing.CreatedAt
+					}
+				} else {
+					if (kind != "pdf" && kind != "image") || blobs.KindForMIME(mime) != kind || !blobs.IsAllowedMIME(mime) {
+						kind, mime = "pdf", "application/pdf"
+					}
+					if sizeBytes < 0 {
+						sizeBytes = 0
+					}
+					if !blobs.IsSHA256Hex(sha256) {
+						sha256 = ""
+					}
+				}
 			} else {
+				// Allegato attivo in cartella tombstone/inesistente: zombie
+				// invisibile, rifiuto riparabile (come per le note), salvo
+				// push già perdente nel LWW.
+				if dto.FolderID != nil {
+					state, err := folderStates.lookup(ctx, *dto.FolderID)
+					if err != nil {
+						log.Printf("sync: errore lettura cartella allegato %s: %v", dto.ID, err)
+						return failure(http.StatusInternalServerError, "errore elaborazione allegato")
+					}
+					if !state.found || state.deleted {
+						loser, err := touchIfLWWLoser(ctx, attachmentsTx, userID, dto.ID, updatedAt, now)
+						if err != nil {
+							log.Printf("sync: errore verifica LWW allegato %s: %v", dto.ID, err)
+							return failure(http.StatusInternalServerError, "errore elaborazione allegato")
+						}
+						if loser {
+							continue
+						}
+						rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: dto.ID, Reason: "invalid_folder_id"})
+						continue
+					}
+				}
 				blob, err := blobsTx.GetBlob(ctx, userID, dto.SHA256)
 				if err != nil {
-					log.Printf("sync: errore lettura blob allegato %s: %v", truncateForLog(dto.ID), err)
+					log.Printf("sync: errore lettura blob allegato %s: %v", dto.ID, err)
 					return failure(http.StatusInternalServerError, "errore verifica allegato")
 				}
-				if blob == nil {
-					rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: truncateForLog(dto.ID), Reason: "blob_missing"})
-					continue
+				blobReason := ""
+				switch {
+				case blob == nil:
+					blobReason = "blob_missing"
+				case blob.SizeBytes != dto.SizeBytes:
+					blobReason = "invalid_size"
+				case blob.Mime != dto.Mime:
+					blobReason = "invalid_mime"
 				}
-				if blob.SizeBytes != dto.SizeBytes {
-					rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: truncateForLog(dto.ID), Reason: "invalid_size"})
-					continue
-				}
-				if blob.Mime != dto.Mime {
-					rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: truncateForLog(dto.ID), Reason: "invalid_mime"})
+				if blobReason != "" {
+					loser, err := touchIfLWWLoser(ctx, attachmentsTx, userID, dto.ID, updatedAt, now)
+					if err != nil {
+						log.Printf("sync: errore verifica LWW allegato %s: %v", dto.ID, err)
+						return failure(http.StatusInternalServerError, "errore elaborazione allegato")
+					}
+					if loser {
+						continue
+					}
+					rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: dto.ID, Reason: blobReason})
 					continue
 				}
 			}
 			a := &models.Attachment{
 				ID: dto.ID, UserID: userID, Name: name, FolderID: dto.FolderID,
-				Kind: dto.Kind, Mime: dto.Mime, SizeBytes: dto.SizeBytes, SHA256: dto.SHA256,
+				Kind: kind, Mime: mime, SizeBytes: sizeBytes, SHA256: sha256,
 				IsFavorite: dto.IsFavorite, IsPinned: dto.IsPinned,
 				CreatedAt: createdAt, UpdatedAt: updatedAt, SyncedAt: now, DeletedAt: deletedAt,
 			}
 			won, err := attachmentsTx.UpsertLWW(ctx, a)
 			if err != nil {
 				if db.IsOwnershipViolation(err) {
-					rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: truncateForLog(dto.ID), Reason: "invalid_folder_id"})
+					loser, lerr := touchIfLWWLoser(ctx, attachmentsTx, userID, dto.ID, updatedAt, now)
+					if lerr != nil {
+						log.Printf("sync: errore verifica LWW allegato %s: %v", dto.ID, lerr)
+						return failure(http.StatusInternalServerError, "errore elaborazione allegato")
+					}
+					if loser {
+						continue
+					}
+					rejected = append(rejected, models.RejectedItem{Kind: "attachment", ID: dto.ID, Reason: "invalid_folder_id"})
 					continue
 				}
-				log.Printf("sync: errore upsert allegato %s: %v", truncateForLog(dto.ID), err)
+				log.Printf("sync: errore upsert allegato %s: %v", dto.ID, err)
 				return failure(http.StatusInternalServerError, "errore elaborazione allegato")
 			}
 			if !won {
 				if err := attachmentsTx.TouchSynced(ctx, userID, dto.ID, now); err != nil {
-					log.Printf("sync: errore touch allegato %s: %v", truncateForLog(dto.ID), err)
+					log.Printf("sync: errore touch allegato %s: %v", dto.ID, err)
 					return failure(http.StatusInternalServerError, "errore elaborazione allegato")
 				}
 			}
@@ -1141,16 +1365,24 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 	// Va applicato PRIMA del conteggio finale: anche il blob occupa spazio e
 	// deve essere contato dalla quota.
 	orderingTx := db.NewOrderingRepo(tx)
+	var orderingVersion int64
+	var orderingData json.RawMessage
 	if req.Ordering != nil {
-		if _, err := orderingTx.Apply(ctx, userID, req.Ordering.BaseVersion, req.Ordering.Data); err != nil {
+		// Apply restituisce già lo stato autoritativo: niente seconda Get del
+		// blob (fino a 1 MiB) a ogni sync con push di posizionamento.
+		version, data, _, err := orderingTx.Apply(ctx, userID, req.Ordering.BaseVersion, req.Ordering.Data)
+		if err != nil {
 			log.Printf("sync: errore salvataggio posizionamento: %v", err)
 			return failure(http.StatusInternalServerError, "errore salvataggio posizionamento")
 		}
-	}
-	orderingVersion, orderingData, err := orderingTx.Get(ctx, userID)
-	if err != nil {
-		log.Printf("sync: errore lettura posizionamento: %v", err)
-		return failure(http.StatusInternalServerError, "errore lettura posizionamento")
+		orderingVersion, orderingData = version, data
+	} else {
+		version, data, err := orderingTx.Get(ctx, userID)
+		if err != nil {
+			log.Printf("sync: errore lettura posizionamento: %v", err)
+			return failure(http.StatusInternalServerError, "errore lettura posizionamento")
+		}
+		orderingVersion, orderingData = version, data
 	}
 
 	usageAfter, err := storageTx.Usage(ctx, userID)
@@ -1208,31 +1440,13 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 	// un full resync basta lo stato attivo.
 	includeTombstones := since > 0
 
-	folders, err := h.Folders.ListSyncedBetween(ctx, userID, since, now, includeTombstones)
+	folders, notes, attachmentDTOs, err := h.pullSnapshot(ctx, userID, since, now, includeTombstones, req.AttachmentsOptIn)
 	if err != nil {
-		log.Printf("sync: errore lettura cartelle: %v", err)
-		return failure(http.StatusInternalServerError, "errore lettura cartelle aggiornate")
-	}
-	notes, err := h.Notes.ListSyncedBetween(ctx, userID, since, now, includeTombstones)
-	if err != nil {
-		log.Printf("sync: errore lettura note: %v", err)
-		return failure(http.StatusInternalServerError, "errore lettura note aggiornate")
-	}
-	var attachmentDTOs []models.AttachmentDTO
-	if h.AttachmentsEnabled && req.AttachmentsOptIn {
-		attachments, err := db.NewAttachmentsRepo(h.SQLDB).ListSyncedBetween(ctx, userID, since, now, includeTombstones)
-		if err != nil {
-			log.Printf("sync: errore lettura allegati: %v", err)
-			return failure(http.StatusInternalServerError, "errore lettura allegati aggiornati")
+		if ctx.Err() != nil {
+			return syncResult{aborted: true}
 		}
-		attachmentDTOs = make([]models.AttachmentDTO, 0, len(attachments))
-		for _, a := range attachments {
-			attachmentDTOs = append(attachmentDTOs, models.AttachmentDTO{
-				ID: a.ID, Name: a.Name, FolderID: a.FolderID, Kind: a.Kind, Mime: a.Mime,
-				SizeBytes: a.SizeBytes, SHA256: a.SHA256, IsFavorite: a.IsFavorite, IsPinned: a.IsPinned,
-				CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt, DeletedAt: a.DeletedAt,
-			})
-		}
+		log.Printf("sync: errore lettura pull: %v", err)
+		return failure(http.StatusInternalServerError, "errore lettura dati aggiornati")
 	}
 
 	resp := &models.SyncResponse{
@@ -1273,13 +1487,114 @@ func (h *SyncHandler) processLocked(ctx context.Context, userID string, req *mod
 	return syncResult{resp: resp}
 }
 
-// validateAttachmentDTO applica in ordine le regole del contratto senza accedere a DB o filesystem.
+// pullSnapshot esegue le query di pull (cartelle, note, allegati) dentro
+// un'unica transazione di lettura: lo snapshot è coerente, così una purge
+// concorrente non può sottrarre un tombstone tra una query e l'altra (il
+// client avanzerebbe il cursore senza averlo mai visto). L'ordering è già
+// stato letto dentro la transazione di scrittura, prima del commit.
+//
+// Attenzione al pool da 1 connessione (modalità locale): dentro la tx si
+// usano SOLO repository bound alla connessione dedicata; qualunque query sul
+// *sql.DB mentre la tx è aperta si bloccherebbe in attesa della stessa
+// connessione. La tx viene rilasciata prima di restituire i dati, quindi
+// prima della scrittura della risposta.
+func (h *SyncHandler) pullSnapshot(ctx context.Context, userID string, since, now int64, includeTombstones, attachmentsOptIn bool) ([]models.Folder, []models.Note, []models.AttachmentDTO, error) {
+	// Niente BeginTx con ReadOnly: il driver libSQL lo rifiuta ("read only
+	// transactions are not supported"). BEGIN DEFERRED esplicito su una
+	// connessione dedicata dà lo stesso snapshot di lettura WAL (la prima
+	// SELECT fissa la vista) senza prendere il lock di scrittura.
+	conn, err := h.SQLDB.Conn(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer conn.Close()
+	// Se il driver rifiuta BEGIN DEFERRED (es. embedded replica, dove le
+	// transazioni sono gestite dal primario) si ricade sulle query singole
+	// di prima invece di far fallire una sync già committata: si perde la
+	// garanzia di snapshot, non i dati del push.
+	var querier interface {
+		ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+		QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+		QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	} = conn
+	rollback := func() error { return nil }
+	if _, err := conn.ExecContext(ctx, `BEGIN DEFERRED`); err != nil {
+		log.Printf("sync: snapshot pull non disponibile (%v), query singole", err)
+		// Rilascia subito la connessione dedicata: col pool da 1 le query sul
+		// *sql.DB si bloccherebbero in attesa di questa stessa connessione.
+		_ = conn.Close()
+		querier = h.SQLDB
+	} else {
+		done := false
+		rollback = func() error {
+			if done {
+				return nil
+			}
+			done = true
+			// Contesto separato: se il client si è disconnesso la connessione
+			// va comunque ripulita prima di tornare al pool.
+			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := conn.ExecContext(rctx, `ROLLBACK`)
+			if err != nil {
+				// Connessione potenzialmente ancora in transazione:
+				// scartala invece di restituirla al pool (in locale è
+				// l'unica: avvelenerebbe ogni sync successiva).
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+			return err
+		}
+	}
+	defer func() { _ = rollback() }()
+
+	folders, err := db.NewFoldersRepo(querier).ListSyncedBetween(ctx, userID, since, now, includeTombstones)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	notes, err := db.NewNotesRepo(querier).ListSyncedBetween(ctx, userID, since, now, includeTombstones)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var attachmentDTOs []models.AttachmentDTO
+	if h.AttachmentsEnabled && attachmentsOptIn {
+		attachments, err := db.NewAttachmentsRepo(querier).ListSyncedBetween(ctx, userID, since, now, includeTombstones)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		attachmentDTOs = make([]models.AttachmentDTO, 0, len(attachments))
+		for _, a := range attachments {
+			attachmentDTOs = append(attachmentDTOs, models.AttachmentDTO{
+				ID: a.ID, Name: a.Name, FolderID: a.FolderID, Kind: a.Kind, Mime: a.Mime,
+				SizeBytes: a.SizeBytes, SHA256: a.SHA256, IsFavorite: a.IsFavorite, IsPinned: a.IsPinned,
+				CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt, DeletedAt: a.DeletedAt,
+			})
+		}
+	}
+	if err := rollback(); err != nil {
+		return nil, nil, nil, err
+	}
+	return folders, notes, attachmentDTOs, nil
+}
+
+// validateAttachmentDTO applica in ordine le regole del contratto senza
+// accedere a DB o filesystem. Per un tombstone valgono solo id e folder_id
+// (e deleted_at > 0): kind/mime/size/sha/created_at legacy sporchi non
+// devono impedire la cancellazione né bloccare il batch.
 func validateAttachmentDTO(dto models.AttachmentDTO, maxBytes int64) string {
 	if !validID(dto.ID) {
 		return "invalid_id"
 	}
 	if dto.FolderID != nil && !validID(*dto.FolderID) {
 		return "invalid_folder_id"
+	}
+	if dto.DeletedAt != nil {
+		if *dto.DeletedAt <= 0 {
+			return "invalid_updated_at"
+		}
+		return ""
+	}
+	if dto.UpdatedAt <= 0 {
+		return "invalid_updated_at"
 	}
 	if dto.CreatedAt <= 0 {
 		return "invalid_created_at"
@@ -1356,13 +1671,20 @@ func applyFolders(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.No
 	for _, fc := range folders {
 		inBatch[fc.ID] = struct{}{}
 	}
+	parentInBatch := func(fc models.FolderDTO) bool {
+		if fc.ParentID == nil {
+			return false
+		}
+		_, ok := inBatch[*fc.ParentID]
+		return ok
+	}
 
 	var deferred []models.FolderDTO
 	for _, fc := range folders {
 		if ctx.Err() != nil {
 			return nil, &syncResult{aborted: true}
 		}
-		outcome, item, fail := applyFolder(ctx, foldersTx, notesTx, userID, fc, now)
+		outcome, item, fail := applyFolder(ctx, foldersTx, notesTx, userID, fc, now, parentInBatch(fc), false)
 		if fail != nil {
 			return nil, fail
 		}
@@ -1370,11 +1692,9 @@ func applyFolders(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.No
 		case folderRejected:
 			rejected = append(rejected, item)
 		case folderParentMissing:
-			if fc.ParentID != nil {
-				if _, ok := inBatch[*fc.ParentID]; ok {
-					deferred = append(deferred, fc)
-					continue
-				}
+			if parentInBatch(fc) {
+				deferred = append(deferred, fc)
+				continue
 			}
 			// parent_id inesistente o di un altro utente: rifiuto ESPLICITO (non
 			// più scarto silenzioso). Il batch verrà annullato per intero e il
@@ -1388,7 +1708,7 @@ func applyFolders(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.No
 		if ctx.Err() != nil {
 			return nil, &syncResult{aborted: true}
 		}
-		outcome, item, fail := applyFolder(ctx, foldersTx, notesTx, userID, fc, now)
+		outcome, item, fail := applyFolder(ctx, foldersTx, notesTx, userID, fc, now, parentInBatch(fc), true)
 		if fail != nil {
 			return nil, fail
 		}
@@ -1399,26 +1719,63 @@ func applyFolders(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.No
 			rejected = append(rejected, item)
 		}
 	}
+	// Le cicliche attive restano rifiutate; un tombstone in un ciclo legacy
+	// deve invece poter essere cancellato: applyFolder in passata differita
+	// lo accetta senza genitore (o conservando quello sul server).
 	for _, fc := range cyclic {
-		rejected = append(rejected, models.RejectedItem{Kind: "folder", ID: fc.ID, Reason: "invalid_parent_id"})
+		if ctx.Err() != nil {
+			return nil, &syncResult{aborted: true}
+		}
+		outcome, item, fail := applyFolder(ctx, foldersTx, notesTx, userID, fc, now, parentInBatch(fc), true)
+		if fail != nil {
+			return nil, fail
+		}
+		if outcome != folderApplied {
+			rejected = append(rejected, item)
+		}
 	}
 	return rejected, nil
 }
 
 // applyFolder valida e applica UNA cartella (upsert LWW, eventuale
-// ri-consegna se il push ha perso, eventuale cascata di cancellazione). Il
-// corpo è quello che prima stava inline nel ciclo di process: stesse
-// validazioni, stessi messaggi, stesso ordine delle operazioni.
+// ri-consegna se il push ha perso, eventuale cascata di cancellazione).
 //
 // Se il trigger di ownership respinge la riga restituisce folderParentMissing
 // con il RejectedItem già pronto: decide il chiamante se differirla o
-// rifiutarla. Il terzo risultato è non nil solo per errori interni.
-func applyFolder(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.NotesRepo, userID string, fc models.FolderDTO, now int64) (folderOutcome, models.RejectedItem, *syncResult) {
+// rifiutarla. Eccezioni, entrambe senza indebolire il trigger per le righe
+// attive:
+//   - push già perdente nel LWW: la vincente viene ri-consegnata e il batch
+//     non si blocca per il parent_id della copia perdente;
+//   - tombstone con genitore inesistente (e non in attesa di un genitore
+//     dello stesso batch, o in passata differita): la cancellazione viene
+//     applicata conservando il genitore sul server se la cartella esiste,
+//     altrimenti con parent_id NULL. Un tombstone legacy non deve bloccare
+//     per sempre ogni sync del dispositivo.
+//
+// Il terzo risultato è non nil solo per errori interni.
+func applyFolder(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.NotesRepo, userID string, fc models.FolderDTO, now int64, parentInBatch, deferredPass bool) (folderOutcome, models.RejectedItem, *syncResult) {
 	if !validID(fc.ID) {
-		return folderRejected, models.RejectedItem{Kind: "folder", ID: truncateForLog(fc.ID), Reason: "invalid_id"}, nil
+		return folderRejected, models.RejectedItem{Kind: "folder", ID: rejectedID(fc.ID), Reason: "invalid_id"}, nil
 	}
-	if fc.ParentID != nil && (!validID(*fc.ParentID) || *fc.ParentID == fc.ID) {
-		return folderRejected, models.RejectedItem{Kind: "folder", ID: fc.ID, Reason: "invalid_parent_id"}, nil
+	updatedAt, deletedAt, reason := normalizeUpdatedDeleted(fc.UpdatedAt, fc.DeletedAt, now)
+	if reason != "" {
+		return folderRejected, models.RejectedItem{Kind: "folder", ID: fc.ID, Reason: reason}, nil
+	}
+	parentID := fc.ParentID
+	if parentID != nil && (!validID(*parentID) || *parentID == fc.ID) {
+		if deletedAt == nil {
+			return folderRejected, models.RejectedItem{Kind: "folder", ID: fc.ID, Reason: "invalid_parent_id"}, nil
+		}
+		// Tombstone con parent_id sporco (legacy): conserva il genitore sul
+		// server se la cartella esiste, altrimenti diventa radice.
+		parentID = nil
+		if current, err := foldersTx.Get(ctx, userID, fc.ID); err != nil {
+			log.Printf("sync: errore lettura cartella %s: %v", fc.ID, err)
+			f := failure(http.StatusInternalServerError, "errore lettura cartella")
+			return folderRejected, models.RejectedItem{}, &f
+		} else if current != nil {
+			parentID = current.ParentID
+		}
 	}
 	name := strings.TrimSpace(fc.Name)
 	if name == "" {
@@ -1427,17 +1784,24 @@ func applyFolder(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.Not
 	if utf8.RuneCountInString(name) > maxNameLen {
 		name = string([]rune(name)[:maxNameLen])
 	}
-	updatedAt, _ := clampClientTime(fc.UpdatedAt, now)
-	var deletedAt *int64
-	if fc.DeletedAt != nil {
-		d, _ := clampClientTime(*fc.DeletedAt, now)
-		deletedAt = &d
+	// Un tombstone per una cartella mai vista (fantasma legacy, es. già
+	// purgata) non deve eseguire la cascata su discendenti attivi creati
+	// dopo: la cascata vale solo se la cartella esisteva sul server.
+	existedBefore := true
+	if deletedAt != nil {
+		current, err := foldersTx.Get(ctx, userID, fc.ID)
+		if err != nil {
+			log.Printf("sync: errore lettura cartella %s: %v", fc.ID, err)
+			f := failure(http.StatusInternalServerError, "errore lettura cartella")
+			return folderRejected, models.RejectedItem{}, &f
+		}
+		existedBefore = current != nil
 	}
 	folder := &models.Folder{
 		ID:        fc.ID,
 		UserID:    userID,
 		Name:      name,
-		ParentID:  fc.ParentID,
+		ParentID:  parentID,
 		UpdatedAt: updatedAt,
 		SyncedAt:  now,
 		DeletedAt: deletedAt,
@@ -1445,37 +1809,81 @@ func applyFolder(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.Not
 	won, err := foldersTx.UpsertLWW(ctx, folder)
 	if err != nil {
 		if db.IsOwnershipViolation(err) || db.IsFolderCycleViolation(err) {
+			current, gerr := foldersTx.Get(ctx, userID, fc.ID)
+			if gerr != nil {
+				log.Printf("sync: errore lettura cartella %s: %v", fc.ID, gerr)
+				f := failure(http.StatusInternalServerError, "errore lettura cartella")
+				return folderRejected, models.RejectedItem{}, &f
+			}
+			if current != nil && current.UpdatedAt > updatedAt {
+				// Perdente LWW: ri-consegna la vincente (con la sua cascata
+				// se è un tombstone) invece di rifiutare il batch.
+				if err := foldersTx.TouchSynced(ctx, userID, fc.ID, now); err != nil {
+					log.Printf("sync: errore touch cartella %s: %v", fc.ID, err)
+					f := failure(http.StatusInternalServerError, "errore elaborazione cartella")
+					return folderRejected, models.RejectedItem{}, &f
+				}
+				// Niente ri-cascata: è già avvenuta quando la cancellazione
+				// vincente è stata applicata; ripeterla ucciderebbe
+				// discendenti attivi creati dopo.
+				return folderApplied, models.RejectedItem{}, nil
+			}
+			if deletedAt != nil && (deferredPass || !parentInBatch) {
+				retry := *folder
+				retry.ParentID = nil
+				if current != nil && current.ParentID != nil {
+					// Conserva il genitore sul server, se esiste ancora.
+					if _, _, found, lerr := foldersTx.LWWState(ctx, userID, *current.ParentID); lerr == nil && found {
+						retry.ParentID = current.ParentID
+					}
+				}
+				won, err := foldersTx.UpsertLWW(ctx, &retry)
+				if err == nil {
+					return finishFolder(ctx, foldersTx, notesTx, userID, &retry, won, existedBefore, updatedAt, now)
+				}
+				if !db.IsOwnershipViolation(err) && !db.IsFolderCycleViolation(err) {
+					log.Printf("sync: errore upsert tombstone cartella %s: %v", fc.ID, err)
+					f := failure(http.StatusInternalServerError, "errore elaborazione cartella")
+					return folderRejected, models.RejectedItem{}, &f
+				}
+			}
 			return folderParentMissing, models.RejectedItem{Kind: "folder", ID: fc.ID, Reason: "invalid_parent_id"}, nil
 		}
 		log.Printf("sync: errore upsert cartella %s: %v", fc.ID, err)
 		f := failure(http.StatusInternalServerError, "errore elaborazione cartella")
 		return folderRejected, models.RejectedItem{}, &f
 	}
+	return finishFolder(ctx, foldersTx, notesTx, userID, folder, won, existedBefore, updatedAt, now)
+}
 
+// finishFolder chiude l'applicazione di una cartella dopo l'upsert: se il
+// push ha perso ri-consegna la vincente, e se lo stato risultante è un
+// tombstone propaga la cascata forzata ai discendenti.
+func finishFolder(ctx context.Context, foldersTx *db.FoldersRepo, notesTx *db.NotesRepo, userID string, folder *models.Folder, won, existedBefore bool, updatedAt, now int64) (folderOutcome, models.RejectedItem, *syncResult) {
 	// Se il push ha vinto, lo stato risultante è quello appena scritto. Se ha
 	// perso, serve una lettura per distinguere una versione attiva da un
 	// tombstone e per ri-consegnare la versione vincente.
 	deleted := folder.DeletedAt != nil
 	if !won {
-		current, err := foldersTx.Get(ctx, userID, fc.ID)
+		current, err := foldersTx.Get(ctx, userID, folder.ID)
 		if err != nil {
-			log.Printf("sync: errore lettura cartella %s: %v", fc.ID, err)
+			log.Printf("sync: errore lettura cartella %s: %v", folder.ID, err)
 			f := failure(http.StatusInternalServerError, "errore lettura cartella")
 			return folderRejected, models.RejectedItem{}, &f
 		}
 		if current != nil && current.UpdatedAt > updatedAt {
 			// Il push ha perso il LWW: ri-consegna la versione vincente.
-			if err := foldersTx.TouchSynced(ctx, userID, fc.ID, now); err != nil {
-				log.Printf("sync: errore touch cartella %s: %v", fc.ID, err)
+			if err := foldersTx.TouchSynced(ctx, userID, folder.ID, now); err != nil {
+				log.Printf("sync: errore touch cartella %s: %v", folder.ID, err)
 				f := failure(http.StatusInternalServerError, "errore elaborazione cartella")
 				return folderRejected, models.RejectedItem{}, &f
 			}
 		}
 		deleted = current != nil && current.DeletedAt != nil
 	}
-	if deleted {
-		if err := cascadeSoftDeleteFolder(ctx, foldersTx, notesTx, userID, fc.ID, now); err != nil {
-			log.Printf("sync: errore cascata cartella %s: %v", fc.ID, err)
+	if deleted && won && existedBefore {
+		if err := cascadeSoftDeleteFolder(ctx, foldersTx, notesTx, userID, folder.ID, now); err != nil {
+			log.Printf("sync: errore cascata cartella %s: %v", folder.ID, err)
 			f := failure(http.StatusInternalServerError, "errore cascata cancellazione cartella")
 			return folderRejected, models.RejectedItem{}, &f
 		}
@@ -1538,11 +1946,17 @@ func orderDeferredFolders(deferred []models.FolderDTO) (ordered, cyclic []models
 	return ordered, cyclic
 }
 
+// truncateForLog tronca a 32 byte senza spezzare una sequenza UTF-8: un
+// taglio a metà runa produrrebbe byte invalidi nei log e nel body 422.
 func truncateForLog(s string) string {
-	if len(s) > 32 {
-		return s[:32]
+	if len(s) <= 32 {
+		return s
 	}
-	return s
+	cut := 32
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // cascadeSoftDeleteFolder propaga la cancellazione di una cartella a tutte

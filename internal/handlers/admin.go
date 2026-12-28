@@ -1,12 +1,14 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"embed"
 	"errors"
+	"fmt"
 	"html/template"
 	"log"
 	"math"
@@ -173,7 +175,7 @@ var flashMessages = map[string]flashDef{
 	"user_id_required":      {"ID utente obbligatorio", true},
 	"delete_failed":         {"Errore nell'eliminazione dell'utente", true},
 	"delete_revoke_failed":  {"Revoca dei token non riuscita: utente non eliminato", true},
-	"user_deleted":          {"Utente e tutti i suoi dati (cartelle e note) eliminati definitivamente", false},
+	"user_deleted":          {"Utente eliminato definitivamente con cartelle, note, allegati e impostazioni; la pulizia dei file degli allegati prosegue in background", false},
 	"rate_limit_enabled":    {"Rate limit per-utente attivato per tutti gli account", false},
 	"rate_limit_disabled":   {"Rate limit per-utente disattivato per tutti gli account", false},
 	"settings_failed":       {"Impossibile aggiornare le impostazioni del server", true},
@@ -229,6 +231,20 @@ func redirectAdminFlash(w http.ResponseWriter, r *http.Request, code string) {
 	redirectFlash(w, r, adminPathWithSearch(adminSearchQuery(r)), code)
 }
 
+// renderAdminTemplate esegue il template in un buffer prima di scrivere:
+// un errore di rendering diventa un 500 pulito, non una pagina troncata
+// con status 200 già inviato.
+func (h *AdminHandler) renderAdminTemplate(w http.ResponseWriter, name string, data any) {
+	var buf bytes.Buffer
+	if err := h.tmpl.ExecuteTemplate(&buf, name, data); err != nil {
+		log.Printf("admin: errore rendering %s: %v", name, err)
+		http.Error(w, "errore interno", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(buf.Bytes())
+}
+
 type loginPageData struct {
 	Nonce        string
 	Flash        string
@@ -243,12 +259,8 @@ func (h *AdminHandler) LoginPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	msg, isErr := flashFromRequest(r)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	data := loginPageData{Nonce: middleware.NonceFromContext(r.Context()), Flash: msg, FlashIsError: isErr}
-	if err := h.tmpl.ExecuteTemplate(w, "admin_login.html", data); err != nil {
-		log.Printf("admin: errore rendering login: %v", err)
-		http.Error(w, "errore interno", http.StatusInternalServerError)
-	}
+	h.renderAdminTemplate(w, "admin_login.html", data)
 }
 
 // Login gestisce POST /admin/login: verifica ADMIN_USER/ADMIN_PASS ed emette
@@ -267,6 +279,7 @@ func (h *AdminHandler) Login(w http.ResponseWriter, r *http.Request) {
 	userOK := constantTimeEqual(username, h.adminUser)
 	passOK := constantTimeEqual(password, h.adminPass)
 	if !(userOK && passOK) {
+		auditAuthLog("admin_login", "failure", username, r, "reason=invalid_credentials")
 		redirectFlash(w, r, "/admin/login", "login_invalid")
 		return
 	}
@@ -278,6 +291,7 @@ func (h *AdminHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	auditAuthLog("admin_login", "success", username, r, "")
 	http.SetCookie(w, &http.Cookie{
 		Name:     middleware.AdminSessionCookieName,
 		Value:    token,
@@ -402,11 +416,7 @@ func (h *AdminHandler) UsersPage(w http.ResponseWriter, r *http.Request) {
 		BlockedCount:     blocked,
 		ExemptCount:      exempt,
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := h.tmpl.ExecuteTemplate(w, "users.html", data); err != nil {
-		log.Printf("admin: errore rendering dashboard: %v", err)
-		http.Error(w, "errore interno", http.StatusInternalServerError)
-	}
+	h.renderAdminTemplate(w, "users.html", data)
 }
 
 // UpdateRateLimitSetting gestisce il toggle globale del rate limit sync.
@@ -426,6 +436,7 @@ func (h *AdminHandler) UpdateRateLimitSetting(w http.ResponseWriter, r *http.Req
 		redirectAdminFlash(w, r, "settings_failed")
 		return
 	}
+	auditAuthLog("admin_rate_limit_toggle", "success", "", r, fmt.Sprintf("enabled=%v", enabled))
 	if enabled {
 		redirectAdminFlash(w, r, "rate_limit_enabled")
 	} else {
@@ -457,6 +468,7 @@ func (h *AdminHandler) UpdateUserRateLimit(w http.ResponseWriter, r *http.Reques
 		redirectAdminFlash(w, r, "user_update_failed")
 		return
 	}
+	auditAuthLog("admin_user_rate_limit", "success", "", r, fmt.Sprintf("target_user_id=%q exempt=%v", sanitizeLogField(userID), exempt))
 	if exempt {
 		redirectAdminFlash(w, r, "user_limit_exempt")
 	} else {
@@ -510,6 +522,7 @@ func (h *AdminHandler) UpdateUserStorageQuota(w http.ResponseWriter, r *http.Req
 		redirectAdminFlash(w, r, "user_update_failed")
 		return
 	}
+	auditAuthLog("admin_user_quota", "success", "", r, fmt.Sprintf("target_user_id=%q quota_bytes=%d", sanitizeLogField(userID), quotaBytes))
 	redirectAdminFlash(w, r, "user_quota_updated")
 }
 
@@ -583,9 +596,11 @@ func (h *AdminHandler) SetUserBlocked(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := h.revokeUserSessions(r.Context(), userID); err != nil {
 			log.Printf("admin: revoca sessioni dopo il blocco di %s: %v", userID, err)
+			auditAuthLog("admin_user_block", "partial", "", r, fmt.Sprintf("target_user_id=%q reason=revoke_failed", sanitizeLogField(userID)))
 			redirectAdminFlash(w, r, "block_revoke_warning")
 			return
 		}
+		auditAuthLog("admin_user_block", "success", "", r, fmt.Sprintf("target_user_id=%q", sanitizeLogField(userID)))
 		redirectAdminFlash(w, r, "user_blocked")
 		return
 	}
@@ -604,6 +619,7 @@ func (h *AdminHandler) SetUserBlocked(w http.ResponseWriter, r *http.Request) {
 		redirectAdminFlash(w, r, "user_update_failed")
 		return
 	}
+	auditAuthLog("admin_user_unblock", "success", "", r, fmt.Sprintf("target_user_id=%q", sanitizeLogField(userID)))
 	redirectAdminFlash(w, r, "user_unblocked")
 }
 
@@ -662,6 +678,7 @@ func (h *AdminHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	auditAuthLog("admin_user_create", "success", username, r, "")
 	redirectAdminFlash(w, r, "user_created")
 }
 
@@ -725,6 +742,7 @@ func (h *AdminHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	auditAuthLog("admin_user_reset_password", "success", user.Username, r, fmt.Sprintf("target_user_id=%q", sanitizeLogField(userID)))
 	redirectAdminFlash(w, r, "password_updated")
 }
 
@@ -775,5 +793,6 @@ func (h *AdminHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		h.cleanupUserFiles(userID)
 	}
 
+	auditAuthLog("admin_user_delete", "success", user.Username, r, fmt.Sprintf("target_user_id=%q", sanitizeLogField(userID)))
 	redirectAdminFlash(w, r, "user_deleted")
 }

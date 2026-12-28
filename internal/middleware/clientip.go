@@ -140,3 +140,21 @@ func (c *ClientIPResolver) ClientIP(r *http.Request) string {
 	}
 	return peer.String()
 }
+
+// RateLimitKey è la chiave da usare nei bucket di rate limiting: come
+// ClientIP, ma gli indirizzi IPv6 sono aggregati al loro /64. Un client
+// IPv6 controlla tipicamente l'intero /64 assegnato e può ruotare
+// indirizzo a ogni richiesta: con la chiave sul singolo indirizzo il
+// limite per-IP sarebbe aggirabile a costo zero. IPv4 invariato.
+func (c *ClientIPResolver) RateLimitKey(r *http.Request) string {
+	ip := c.ClientIP(r)
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	a = a.Unmap().WithZone("")
+	if a.Is6() {
+		return netip.PrefixFrom(a, 64).Masked().String()
+	}
+	return a.String()
+}

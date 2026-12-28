@@ -174,6 +174,11 @@ func (m *AdminSessionManager) Validate(ctx context.Context, token string) error 
 	if !parsed.Valid || claims.Subject != adminSessionSubject {
 		return errors.New("sessione admin non valida")
 	}
+	// Fail-closed: exp e jti sono obbligatori. Senza exp il cookie non
+	// scadrebbe mai; senza jti non sarebbe revocabile al logout.
+	if claims.ExpiresAt == nil || claims.ID == "" {
+		return errors.New("sessione admin non valida")
+	}
 	if claims.Credential == "" || !hmac.Equal([]byte(claims.Credential), []byte(m.credential)) {
 		return errors.New("sessione admin non più valida")
 	}

@@ -54,6 +54,11 @@ USER app
 
 ENV DB_PATH=/data/app.db
 ENV BLOB_DIR=/data/blobs
+# Il binario nudo ascolta solo su 127.0.0.1 (default HOST); nel container
+# deve ascoltare su tutte le interfacce, altrimenti il port publishing di
+# Docker/Compose non lo raggiunge. L'esposizione resta controllata dal
+# binding pubblicato (compose: solo 127.0.0.1 dell'host).
+ENV HOST=0.0.0.0
 ENV PORT=8080
 # JWT_SECRET, ADMIN_USER e ADMIN_PASS NON hanno default: vanno passati a
 # runtime (docker run -e / compose / secret), altrimenti il server si rifiuta
