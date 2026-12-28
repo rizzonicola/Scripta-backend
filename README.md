@@ -21,7 +21,7 @@ are stored separately under `BLOB_DIR` with user-scoped SHA-256 paths.
 
 ## Requirements
 
-- **Go 1.26.12** exactly (see [Toolchain pin](#toolchain-pin)).
+- **Go 1.27.5** exactly (see [Toolchain pin](#toolchain-pin)).
 - **CGO enabled** and a C compiler (`gcc`) plus glibc headers. The official
   `go-libsql` prebuilt library is glibc-based: Debian/Ubuntu work, Alpine/musl
   does not.
@@ -29,12 +29,12 @@ are stored separately under `BLOB_DIR` with user-scoped SHA-256 paths.
 
 ### Toolchain pin
 
-`go.mod` declares `go 1.26.0` / `toolchain go1.26.12`, and CI, the Dockerfile and
-the documented commands all pin **1.26.12**. The pin keeps builds reproducible
-and includes the standard-library security fixes that `govulncheck` reports for
-older patches (`GO-2026-6859`, `GO-2026-7037`, `GO-2026-7039`,
-`GO-2026-7052`). The official `go-libsql` prebuilt archive links successfully
-with this toolchain; the previous 1.26.10 pin is no longer needed.
+`go.mod` declares `go 1.27.0` / `toolchain go1.27.5`, and CI, the Dockerfile and
+the documented commands all pin **1.27.5**. The pin keeps builds reproducible
+and on a supported release line with current standard-library security fixes.
+The official `go-libsql` prebuilt archive was verified to link and pass the
+test suite with this toolchain (the previous 1.26.12 pin reached end of life
+with Go 1.28).
 
 CI runs `govulncheck` without an allowlist: any reachable vulnerability fails
 the build.
@@ -480,7 +480,7 @@ return `200` with server metadata and never query the database:
 {
   "status": "ok",
   "name": "Scripta Notes Server",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "architecture": "local-first delta-sync (id-based, last-write-wins, server-stamped cursor)",
   "license": "GPL-3.0",
   "credits": {
@@ -568,7 +568,7 @@ files on the local disk are not replicated.
 ## Development
 
 ```bash
-export GOTOOLCHAIN=go1.26.12
+export GOTOOLCHAIN=go1.27.5
 export CGO_ENABLED=1
 
 gofmt -l .
@@ -583,7 +583,7 @@ Regenerate the golden contract fixtures after intentional protocol changes:
 bash scripts/record_golden_contract.sh
 ```
 
-CI runs on Ubuntu with Go 1.26.12: module verification, tidy check, gofmt, vet,
+CI runs on Ubuntu with Go 1.27.5: module verification, tidy check, gofmt, vet,
 race tests, and `govulncheck` through `scripts/check-govulncheck.py`.
 
 When using a reverse proxy, allow request bodies of at least 16 MiB for blob

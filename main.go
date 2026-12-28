@@ -32,7 +32,7 @@ import (
 var templatesFS embed.FS
 
 // serverVersion è riportata da /healthz (e verificata dai test).
-const serverVersion = "2.2.0"
+const serverVersion = "2.2.1"
 
 // methodNotAllowed risponde 405 in JSON (con header Allow) per le rotte il
 // cui controllo del metodo vive in main.go: i pattern con metodo del mux

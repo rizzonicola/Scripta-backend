@@ -5,12 +5,11 @@
 # glibc-based (Debian/Ubuntu). Alpine (musl) causa un mismatch del linker
 # dinamico e il binario non parte ("invalid ELF header" / crash al primo
 # uso del DB). Per questo la migrazione sposta anche l'immagine base.
-# Go 1.26.12: include le correzioni stdlib segnalate da govulncheck
-# (GO-2026-6859, GO-2026-7037, GO-2026-7039, GO-2026-7052) e linka
-# l'archivio precompilato di go-libsql.
+# Go 1.27.5 su Debian trixie (stable corrente): patch stdlib aggiornata e
+# archivio precompilato di go-libsql verificato con questo toolchain.
 # Il tag è fissato alla patch verificata per rendere la build riproducibile.
 # Digest multi-arch (OCI index) fissato: il tag da solo può essere ripuntato.
-FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS builder
 
 WORKDIR /src
 
@@ -35,7 +34,7 @@ RUN go build -ldflags="-s -w" -o /out/notes-server .
 
 # --- Stage 2: runtime ---
 # debian-slim (glibc) invece di alpine: vedi nota sopra sul binding nativo.
-FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
     ca-certificates \
